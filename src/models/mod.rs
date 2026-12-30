@@ -8,7 +8,7 @@ pub mod auth;
 pub mod file;
 pub mod session;
 
-pub use auth::{LoginResponse, UserInfo};
+pub use auth::{LoginResponse, Role, UserInfo, UserSummary};
 pub use file::{FileInfo, ShareLinkResponse, UploadResponse};
 pub use session::CreateSessionResponse;
 #[cfg(feature = "server")]

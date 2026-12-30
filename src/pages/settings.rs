@@ -1,16 +1,22 @@
-//! Server configuration page (ADMIN only).
+//! Account and server settings.
 //!
-//! Storage defaults are editable at runtime (take effect immediately).
-//! All other settings are read-only here — they must be changed via
-//! `hermes.toml` or environment variables and require a server restart.
+//! * Every signed-in user: change own password.
+//! * Admins: manage users (create, delete, reset password, quota) and the
+//!   runtime storage defaults. Other server settings are read-only here —
+//!   they come from `hermes.toml` / environment variables. Credentials are
+//!   never shown or stored in the database.
+//!
+//! The server enforces all of this; hiding sections is only UX.
 
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
-use crate::api::{get_app_config, set_app_config};
-#[allow(unused_imports)]
-use crate::app::Route;
+use crate::api::{
+    change_password, create_user, delete_user, get_app_config, get_session_user, list_users,
+    reset_user_password, set_app_config, set_user_quota,
+};
+use crate::models::Role;
 
 // Config key constants (mirrors server::config::keys — duplicated here to
 // avoid importing server-only code into the WASM build)
@@ -23,8 +29,6 @@ mod keys {
     pub const STORAGE_S3_BUCKET: &str = "storage.s3.bucket";
     pub const STORAGE_S3_REGION: &str = "storage.s3.region";
     pub const STORAGE_S3_ENDPOINT: &str = "storage.s3.endpoint";
-    pub const STORAGE_S3_ACCESS_KEY_ID: &str = "storage.s3.access_key_id";
-    pub const STORAGE_S3_SECRET_ACCESS_KEY: &str = "storage.s3.secret_access_key";
 }
 
 // ── Quota helpers (client-side, no server deps) ───────────────────────────────
@@ -169,8 +173,6 @@ fn field_meta(key: &str) -> FieldMeta {
         keys::STORAGE_S3_BUCKET => FieldMeta { label: "Bucket", hint: "", secret: false, suffix: "" },
         keys::STORAGE_S3_REGION => FieldMeta { label: "Region", hint: "", secret: false, suffix: "" },
         keys::STORAGE_S3_ENDPOINT => FieldMeta { label: "Endpoint", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_ACCESS_KEY_ID => FieldMeta { label: "Access key ID", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_SECRET_ACCESS_KEY => FieldMeta { label: "Secret access key", hint: "", secret: true, suffix: "" },
         _ => FieldMeta { label: "unknown", hint: "", secret: false, suffix: "" },
     }
 }
@@ -201,13 +203,11 @@ const SECTIONS: &[Section] = &[
         editable: false,
     },
     Section {
-        title: "S3 Backend",
+        title: "S3 / R2 Backend",
         keys: &[
             keys::STORAGE_S3_BUCKET,
             keys::STORAGE_S3_REGION,
             keys::STORAGE_S3_ENDPOINT,
-            keys::STORAGE_S3_ACCESS_KEY_ID,
-            keys::STORAGE_S3_SECRET_ACCESS_KEY,
         ],
         editable: false,
     },
@@ -217,20 +217,263 @@ const SECTIONS: &[Section] = &[
 
 #[component]
 pub fn Settings() -> Element {
-    let _nav = use_navigator();
+    let me = use_resource(get_session_user);
+    let is_admin = matches!(me.read().as_ref(), Some(Ok(u)) if u.role == Role::Admin);
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let role = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("hermes-role").ok().flatten())
-            .unwrap_or_default();
-        if role != "ADMIN" {
-            _nav.push(Route::Home {});
-            return rsx! { div {} };
+    rsx! {
+        div { class: "page-wrapper",
+            div { class: "max-w-2xl mx-auto px-4 py-10 flex flex-col gap-8",
+                div { class: "flex flex-col gap-1",
+                    div { class: "flex items-center gap-[0.55rem] mb-1",
+                        span { class: "w-[6px] h-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)] shrink-0" }
+                        span { class: "text-[0.7rem] tracking-[0.2em] uppercase text-[var(--text-muted)]",
+                            if is_admin { "ADMIN PANEL" } else { "ACCOUNT" }
+                        }
+                    }
+                    h1 { class: "text-[1.4rem] font-medium tracking-[0.08em] text-[var(--text-bright)]",
+                        if is_admin { "SETTINGS" } else { "YOUR ACCOUNT" }
+                    }
+                    if let Some(Ok(u)) = me.read().as_ref() {
+                        span { class: "text-[0.8rem] text-[var(--text-muted)]", "{u.email}" }
+                    }
+                }
+
+                AccountSection {}
+
+                if is_admin {
+                    UsersSection {}
+                    ServerConfigSections {}
+                }
+            }
         }
     }
+}
 
+// ── Shared bits ───────────────────────────────────────────────────────────────
+
+const CARD: &str = "bg-[var(--surface)] border border-[var(--border)] rounded-lg p-6 flex flex-col gap-5 hover:border-[var(--border-lit)] transition-colors";
+const H2: &str = "text-[0.82rem] font-medium tracking-[0.18em] uppercase text-[var(--text-bright)]";
+const INPUT: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
+const BTN: &str = "bg-[var(--accent-dim)] border border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50";
+const BTN_DANGER: &str = "border border-[var(--error)] text-[var(--error)] text-[0.68rem] tracking-[0.12em] uppercase px-3 py-[0.3rem] rounded cursor-pointer hover:bg-[var(--error-dim)] transition-all";
+const LABEL: &str = "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--text-muted)]";
+
+/// Strips the transport prefixes from a server-function error.
+fn clean_err(e: impl std::fmt::Display) -> String {
+    let raw = e.to_string();
+    raw.strip_prefix("error running server function: ")
+        .or_else(|| raw.strip_prefix("ServerFnError: "))
+        .unwrap_or(&raw)
+        .trim_end_matches(" (details: None)")
+        .to_owned()
+}
+
+#[component]
+fn Status(state: Option<Result<String, String>>) -> Element {
+    rsx! {
+        div { class: "text-[0.75rem]", role: "status",
+            match state {
+                Some(Ok(msg)) => rsx! { span { class: "text-[var(--accent)]", "✓ {msg}" } },
+                Some(Err(msg)) => rsx! { span { class: "text-[var(--error)]", "{msg}" } },
+                None => rsx! { span {} },
+            }
+        }
+    }
+}
+
+// ── Account: change own password ──────────────────────────────────────────────
+
+#[component]
+fn AccountSection() -> Element {
+    let mut current = use_signal(String::new);
+    let mut new = use_signal(String::new);
+    let mut confirm = use_signal(String::new);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    let submit = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (c, n, k) = (current.read().clone(), new.read().clone(), confirm.read().clone());
+        if n != k {
+            state.set(Some(Err("new passwords do not match".into())));
+            return;
+        }
+        spawn(async move {
+            match change_password(c, n).await {
+                Ok(()) => {
+                    current.set(String::new());
+                    new.set(String::new());
+                    confirm.set(String::new());
+                    state.set(Some(Ok("Password changed — other sessions were signed out".into())));
+                }
+                Err(e) => state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    rsx! {
+        form { class: CARD, onsubmit: submit,
+            h2 { class: H2, "Change password" }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-current", "Current password" }
+                input { id: "pw-current", class: INPUT, r#type: "password", autocomplete: "current-password",
+                    value: "{current}", oninput: move |e| current.set(e.value()) }
+            }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-new", "New password (min. 10 characters)" }
+                input { id: "pw-new", class: INPUT, r#type: "password", autocomplete: "new-password",
+                    value: "{new}", oninput: move |e| new.set(e.value()) }
+            }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-confirm", "Confirm new password" }
+                input { id: "pw-confirm", class: INPUT, r#type: "password", autocomplete: "new-password",
+                    value: "{confirm}", oninput: move |e| confirm.set(e.value()) }
+            }
+            div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
+                Status { state: state.read().clone() }
+                button { class: BTN, r#type: "submit", "Change password" }
+            }
+        }
+    }
+}
+
+// ── Users (admin) ─────────────────────────────────────────────────────────────
+
+#[component]
+fn UsersSection() -> Element {
+    let mut users = use_resource(list_users);
+    let mut email = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut admin = use_signal(|| false);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    let create = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (e, p, a) = (email.read().clone(), password.read().clone(), *admin.read());
+        spawn(async move {
+            match create_user(e, p, a).await {
+                Ok(u) => {
+                    email.set(String::new());
+                    password.set(String::new());
+                    admin.set(false);
+                    state.set(Some(Ok(format!("Created {}", u.email))));
+                    users.restart();
+                }
+                Err(e) => state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: CARD,
+            h2 { class: H2, "Users" }
+
+            match users.read().as_ref() {
+                None => rsx! { span { class: "text-[0.8rem] text-[var(--text-muted)]", "Loading users…" } },
+                Some(Err(e)) => rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{clean_err(e)}" } },
+                Some(Ok(list)) => rsx! {
+                    div { class: "flex flex-col divide-y divide-[var(--border)]",
+                        for u in list.clone() {
+                            UserRow { key: "{u.id}", user: u, on_change: move |msg: Result<String, String>| {
+                                state.set(Some(msg));
+                                users.restart();
+                            } }
+                        }
+                    }
+                },
+            }
+
+            form { class: "flex flex-col gap-3 pt-4 border-t border-[var(--border)]", onsubmit: create,
+                span { class: LABEL, "Add user" }
+                input { class: INPUT, r#type: "email", placeholder: "email", autocomplete: "off",
+                    value: "{email}", oninput: move |e| email.set(e.value()) }
+                input { class: INPUT, r#type: "password", placeholder: "initial password (min. 10)", autocomplete: "new-password",
+                    value: "{password}", oninput: move |e| password.set(e.value()) }
+                label { class: "flex items-center gap-2 text-[0.8rem] text-[var(--text-muted)]",
+                    input { r#type: "checkbox", checked: *admin.read(), onchange: move |e| admin.set(e.checked()) }
+                    "Administrator"
+                }
+                div { class: "flex items-center justify-between",
+                    Status { state: state.read().clone() }
+                    button { class: BTN, r#type: "submit", "Create user" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn UserRow(user: crate::models::UserSummary, on_change: EventHandler<Result<String, String>>) -> Element {
+    let mut new_pw = use_signal(String::new);
+    let mut quota = use_signal(|| match user.quota_bytes {
+        None => String::new(),
+        Some(0) => "unlimited".to_owned(),
+        Some(b) => format_bytes(b as u64).replace(' ', ""),
+    });
+    let id = user.id.clone();
+    let used = format_bytes(user.used_bytes.max(0) as u64);
+    let role = user.role.as_str();
+
+    let id_del = id.clone();
+    let email_del = user.email.clone();
+    let id_pw = id.clone();
+    let id_q = id.clone();
+
+    rsx! {
+        div { class: "flex flex-col gap-2 py-3",
+            div { class: "flex items-center justify-between gap-3",
+                div { class: "flex flex-col",
+                    span { class: "text-[0.85rem] text-[var(--text-bright)]", "{user.email}" }
+                    span { class: "text-[0.7rem] text-[var(--text-muted)]", "{role} · using {used}" }
+                }
+                button { class: BTN_DANGER, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_del.clone();
+                        let email = email_del.clone();
+                        spawn(async move {
+                            on_change.call(delete_user(id).await.map(|_| format!("Deleted {email}")).map_err(clean_err));
+                        });
+                    },
+                    "Delete"
+                }
+            }
+            div { class: "flex gap-2",
+                input { class: INPUT, r#type: "password", placeholder: "new password", autocomplete: "new-password",
+                    value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
+                button { class: BTN, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_pw.clone();
+                        let pw = new_pw.read().clone();
+                        spawn(async move {
+                            let res = reset_user_password(id, pw).await;
+                            if res.is_ok() { new_pw.set(String::new()); }
+                            on_change.call(res.map(|_| "Password reset".to_owned()).map_err(clean_err));
+                        });
+                    },
+                    "Reset"
+                }
+            }
+            div { class: "flex gap-2",
+                input { class: INPUT, placeholder: "quota (empty = default, e.g. 5GB, unlimited)",
+                    value: "{quota}", oninput: move |e| quota.set(e.value()) }
+                button { class: BTN, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_q.clone();
+                        let q = quota.read().clone();
+                        spawn(async move {
+                            on_change.call(set_user_quota(id, q).await.map(|_| "Quota saved".to_owned()).map_err(clean_err));
+                        });
+                    },
+                    "Set quota"
+                }
+            }
+        }
+    }
+}
+
+// ── Server config (admin) ─────────────────────────────────────────────────────
+
+#[component]
+fn ServerConfigSections() -> Element {
     let config_res = use_resource(get_app_config);
     let mut edits: Signal<HashMap<String, String>> = use_signal(HashMap::new);
 
@@ -249,62 +492,36 @@ pub fn Settings() -> Element {
         use_signal(HashMap::new);
 
     rsx! {
-        div { class: "page-wrapper",
-            div { class: "max-w-2xl mx-auto px-4 py-10 flex flex-col gap-8",
-
-                // Header
-                div { class: "flex flex-col gap-1",
-                    div { class: "flex items-center gap-[0.55rem] mb-1",
-                        span { class: "w-[6px] h-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)] shrink-0" }
-                        span { class: "text-[0.7rem] tracking-[0.2em] uppercase text-[var(--text-muted)]",
-                            "ADMIN PANEL"
-                        }
-                    }
-                    h1 { class: "text-[1.4rem] font-medium tracking-[0.08em] text-[var(--text-bright)]",
-                        "SERVER CONFIGURATION"
-                    }
+        match config_res.read().as_ref() {
+            None => rsx! {
+                div { class: "flex items-center gap-3 text-[var(--text-muted)] text-[0.8rem]",
+                    span { class: "login-spinner" }
+                    "Loading configuration…"
                 }
-
-                match config_res.read().as_ref() {
-                    None => rsx! {
-                        div { class: "flex items-center gap-3 text-[var(--text-muted)] text-[0.8rem]",
-                            span { class: "login-spinner" }
-                            "Loading configuration…"
-                        }
-                    },
-                    Some(Err(e)) => rsx! {
-                        div { class: "login-error",
-                            svg {
-                                view_box: "0 0 16 16", fill: "none", stroke: "currentColor",
-                                stroke_width: "1.5", style: "width:15px;height:15px;flex-shrink:0",
-                                circle { cx: "8", cy: "8", r: "7" }
-                                path { d: "M8 5v3M8 10.5v.5" }
+            },
+            Some(Err(e)) => rsx! {
+                div { class: "login-error", span { "Failed to load config: {clean_err(e)}" } }
+            },
+            Some(Ok(_)) => rsx! {
+                for section in SECTIONS {
+                    if section.keys.iter().any(|k| edits.read().contains_key(*k)) {
+                        if section.editable {
+                            EditableSection {
+                                title: section.title,
+                                section_keys: section.keys,
+                                edits,
+                                save_state,
                             }
-                            span { "Failed to load config: {e}" }
-                        }
-                    },
-                    Some(Ok(_)) => rsx! {
-                        for section in SECTIONS {
-                            if section.keys.iter().any(|k| edits.read().contains_key(*k)) {
-                                if section.editable {
-                                    EditableSection {
-                                        title: section.title,
-                                        section_keys: section.keys,
-                                        edits,
-                                        save_state,
-                                    }
-                                } else {
-                                    ReadonlySection {
-                                        title: section.title,
-                                        section_keys: section.keys,
-                                        edits,
-                                    }
-                                }
+                        } else {
+                            ReadonlySection {
+                                title: section.title,
+                                section_keys: section.keys,
+                                edits,
                             }
                         }
-                    },
+                    }
                 }
-            }
+            },
         }
     }
 }

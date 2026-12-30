@@ -12,6 +12,7 @@ fn make_config() -> HermesConfig {
         database: DatabaseConfig::default(),
         admin: AdminConfig::default(),
         storage: StorageAppConfig::default(),
+        turn: Default::default(),
     }
 }
 
@@ -80,6 +81,27 @@ async fn sync_skips_s3_keys_when_not_configured() {
     cfg.sync_to_db(&pool).await.unwrap();
     assert!(config::db_get(&pool, keys::STORAGE_S3_BUCKET).await.is_none());
     assert!(config::db_get(&pool, keys::STORAGE_S3_REGION).await.is_none());
+}
+
+#[tokio::test]
+async fn sync_never_stores_s3_credentials() {
+    let pool = test_pool().await;
+    // A database written by an older version still holds the credentials.
+    config::db_set(&pool, keys::STORAGE_S3_SECRET_ACCESS_KEY, "old-secret").await.unwrap();
+    config::db_set(&pool, keys::STORAGE_S3_ACCESS_KEY_ID, "old-key").await.unwrap();
+
+    let mut cfg = make_config();
+    cfg.storage.s3 = Some(S3StorageConfig {
+        bucket: "b".to_owned(),
+        region: "auto".to_owned(),
+        endpoint: None,
+        access_key_id: "AKID".to_owned(),
+        secret_access_key: "secret".to_owned(),
+    });
+    cfg.sync_to_db(&pool).await.unwrap();
+
+    assert!(config::db_get(&pool, keys::STORAGE_S3_SECRET_ACCESS_KEY).await.is_none());
+    assert!(config::db_get(&pool, keys::STORAGE_S3_ACCESS_KEY_ID).await.is_none());
 }
 
 #[tokio::test]

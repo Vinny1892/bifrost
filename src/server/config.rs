@@ -44,16 +44,50 @@ pub struct HermesConfig {
     pub admin: AdminConfig,
     #[serde(default)]
     pub storage: StorageAppConfig,
+    #[serde(default)]
+    pub turn: TurnConfig,
 }
 
 // ── Sub-sections ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub base_url: String,
     pub log: String,
+    /// Largest accepted upload body (e.g. `"2GB"`). `"unlimited"` disables the cap.
+    pub max_upload_size: QuotaBytes,
+    /// Mark the session cookie `Secure`. Defaults to `true` when `base_url`
+    /// starts with `https://`.
+    pub cookie_secure: Option<bool>,
+}
+
+impl ServerConfig {
+    /// Whether the session cookie must carry the `Secure` attribute.
+    pub fn cookie_secure(&self) -> bool {
+        self.cookie_secure
+            .unwrap_or_else(|| self.base_url.starts_with("https://"))
+    }
+}
+
+/// ICE servers handed to WebRTC peers.
+///
+/// * `cloudflare_key_id` + `cloudflare_api_token` → short-lived credentials
+///   from Cloudflare Realtime TURN, generated per session.
+/// * `urls` (+ optional `username` / `credential`) → a static STUN/TURN
+///   server such as a self-hosted coturn.
+///
+/// With nothing configured, peers fall back to public STUN only.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TurnConfig {
+    pub cloudflare_key_id: Option<String>,
+    pub cloudflare_api_token: Option<String>,
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -194,6 +228,8 @@ impl Default for ServerConfig {
             port: 8080,
             base_url: "http://localhost:8080".to_owned(),
             log: "hermes=info".to_owned(),
+            max_upload_size: QuotaBytes::Bytes(2 * 1_024 * 1_024 * 1_024),
+            cookie_secure: None,
         }
     }
 }
@@ -228,6 +264,26 @@ impl Default for StorageAppConfig {
     }
 }
 
+// ── Global ────────────────────────────────────────────────────────────────────
+
+static GLOBAL: std::sync::OnceLock<HermesConfig> = std::sync::OnceLock::new();
+
+/// Stores the resolved config for code that has no Axum state (server functions).
+pub fn set_global(cfg: HermesConfig) {
+    let _ = GLOBAL.set(cfg);
+}
+
+/// The config stored by [`set_global`], or defaults (tests, tools).
+pub fn global() -> &'static HermesConfig {
+    GLOBAL.get_or_init(|| HermesConfig {
+        server: ServerConfig::default(),
+        database: DatabaseConfig::default(),
+        admin: AdminConfig::default(),
+        storage: StorageAppConfig::default(),
+        turn: TurnConfig::default(),
+    })
+}
+
 // ── Loader ────────────────────────────────────────────────────────────────────
 
 impl HermesConfig {
@@ -250,6 +306,7 @@ impl HermesConfig {
                 database: DatabaseConfig::default(),
                 admin: AdminConfig::default(),
                 storage: StorageAppConfig::default(),
+                turn: TurnConfig::default(),
             }
         };
 
@@ -269,6 +326,30 @@ impl HermesConfig {
         }
         if let Ok(v) = std::env::var("BASE_URL") {
             self.server.base_url = v;
+        }
+        if let Ok(v) = std::env::var("MAX_UPLOAD_SIZE") {
+            match parse_quota_str(&v) {
+                Ok(q) => self.server.max_upload_size = q,
+                Err(e) => eprintln!("MAX_UPLOAD_SIZE ignored: {e}"),
+            }
+        }
+        if let Ok(v) = std::env::var("COOKIE_SECURE") {
+            self.server.cookie_secure = Some(matches!(v.as_str(), "1" | "true" | "yes"));
+        }
+        if let Ok(v) = std::env::var("CF_TURN_KEY_ID") {
+            self.turn.cloudflare_key_id = Some(v);
+        }
+        if let Ok(v) = std::env::var("CF_TURN_API_TOKEN") {
+            self.turn.cloudflare_api_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("TURN_URLS") {
+            self.turn.urls = v.split(',').map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()).collect();
+        }
+        if let Ok(v) = std::env::var("TURN_USERNAME") {
+            self.turn.username = Some(v);
+        }
+        if let Ok(v) = std::env::var("TURN_CREDENTIAL") {
+            self.turn.credential = Some(v);
         }
         if let Ok(v) = std::env::var("RUST_LOG") {
             self.server.log = v;
@@ -337,6 +418,17 @@ impl HermesConfig {
                 s3.secret_access_key = v;
             }
         }
+
+        // Cloudflare R2 only accepts the region "auto".
+        if let Some(s3) = &mut self.storage.s3 {
+            let is_r2 = s3
+                .endpoint
+                .as_deref()
+                .is_some_and(|e| e.contains("r2.cloudflarestorage.com"));
+            if s3.region.is_empty() || (is_r2 && s3.region != "auto") {
+                s3.region = if is_r2 { "auto".to_owned() } else { "us-east-1".to_owned() };
+            }
+        }
     }
 }
 
@@ -352,8 +444,11 @@ pub mod keys {
     pub const STORAGE_S3_BUCKET: &str = "storage.s3.bucket";
     pub const STORAGE_S3_REGION: &str = "storage.s3.region";
     pub const STORAGE_S3_ENDPOINT: &str = "storage.s3.endpoint";
+    /// Legacy keys: no longer written, deleted on boot.
     pub const STORAGE_S3_ACCESS_KEY_ID: &str = "storage.s3.access_key_id";
     pub const STORAGE_S3_SECRET_ACCESS_KEY: &str = "storage.s3.secret_access_key";
+    /// Keys the admin UI may change at runtime.
+    pub const EDITABLE: &[&str] = &[STORAGE_DEFAULT_QUOTA, STORAGE_DEFAULT_LOCAL_RATIO];
 }
 
 impl HermesConfig {
@@ -390,14 +485,20 @@ impl HermesConfig {
             .await?;
         }
 
+        // Credentials never live in the database: older versions stored them
+        // here, so wipe any leftovers.
+        sqlx::query("DELETE FROM server_config WHERE key IN (?, ?)")
+            .bind(keys::STORAGE_S3_ACCESS_KEY_ID)
+            .bind(keys::STORAGE_S3_SECRET_ACCESS_KEY)
+            .execute(pool)
+            .await?;
+
         if let Some(local) = &self.storage.local {
             upsert(pool, keys::STORAGE_LOCAL_PATH, &local.path, &now).await?;
         }
         if let Some(s3) = &self.storage.s3 {
             upsert(pool, keys::STORAGE_S3_BUCKET, &s3.bucket, &now).await?;
             upsert(pool, keys::STORAGE_S3_REGION, &s3.region, &now).await?;
-            upsert(pool, keys::STORAGE_S3_ACCESS_KEY_ID, &s3.access_key_id, &now).await?;
-            upsert(pool, keys::STORAGE_S3_SECRET_ACCESS_KEY, &s3.secret_access_key, &now).await?;
             if let Some(ep) = &s3.endpoint {
                 upsert(pool, keys::STORAGE_S3_ENDPOINT, ep, &now).await?;
             }

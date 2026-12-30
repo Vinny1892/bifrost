@@ -22,11 +22,17 @@ pub fn Login() -> Element {
     {
         let already_logged_in = web_sys::window()
             .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("hermes-token").ok().flatten())
+            .and_then(|s| s.get_item("hermes-auth").ok().flatten())
             .is_some();
         if already_logged_in {
             if let Some(win) = web_sys::window() {
-                let _ = win.location().replace("/");
+                let next = win
+                    .location()
+                    .search()
+                    .ok()
+                    .and_then(|q| crate::app::safe_next_path(&q))
+                    .unwrap_or_else(|| "/".to_owned());
+                let _ = win.location().replace(&next);
             }
             return rsx! { div {} };
         }
@@ -78,19 +84,29 @@ pub fn Login() -> Element {
         spawn(async move {
             match login_user(email_val, pass_val).await {
                 Ok(resp) => {
+                    // The session token is in an HttpOnly cookie set by the
+                    // server; localStorage only keeps UI hints (never secrets).
                     #[cfg(target_arch = "wasm32")]
-                    {
-                        use dioxus::document::eval;
-                        let token = resp.token.clone();
-                        let role  = resp.role.as_str();
-                        let mut ev = eval(&format!(
-                            "localStorage.setItem('hermes-token','{token}');\
-                             localStorage.setItem('hermes-role','{role}');\
-                             dioxus.send(true);"
-                        ));
-                        let _ = ev.recv::<bool>().await;
+                    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                        let _ = storage.set_item("hermes-auth", "1");
+                        let _ = storage.set_item("hermes-role", resp.role.as_str());
+                        let _ = storage.set_item("hermes-email", &resp.email);
                     }
                     drop(resp);
+                    // Back to the link that sent the user here (server routes
+                    // like /share/… need a full navigation), else home.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let next = web_sys::window()
+                            .and_then(|w| w.location().search().ok())
+                            .and_then(|q| crate::app::safe_next_path(&q));
+                        if let Some(next) = next {
+                            if let Some(win) = web_sys::window() {
+                                let _ = win.location().replace(&next);
+                            }
+                            return;
+                        }
+                    }
                     nav.push(Route::Home {});
                 }
                 Err(e) => {

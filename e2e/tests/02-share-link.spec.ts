@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, request as playwrightRequest } from '@playwright/test';
 import * as path from 'path';
 import { uploadViaApi, waitForWasm } from '../fixtures/helpers';
 
@@ -26,22 +26,27 @@ test.describe('Share link flow', () => {
     const shareLinkCode = page.locator('.share-link-code').first();
     await expect(shareLinkCode).toBeVisible();
     const directUrl = await shareLinkCode.textContent();
-    expect(directUrl).toMatch(/\/f\//);
+    expect(directUrl).toMatch(/\/d\//);
 
     // Click "Generate 10-min share link"
     await page.locator('button:has-text("Generate 10-min share link")').click();
 
     // A second share-link-code with /share/ should appear
-    await expect(page.locator('.share-link-code').filter({ hasText: '/share/' }))
-      .toBeVisible({ timeout: 10_000 });
+    const shareCode = page.locator('.share-link-code').filter({ hasText: '/share/' });
+    await expect(shareCode).toBeVisible({ timeout: 10_000 });
+
+    // The share link downloads the file for signed-in users only.
+    const shareUrl = new URL((await shareCode.textContent()) ?? '');
+    const anon = await playwrightRequest.newContext();
+    expect((await anon.get(shareUrl.toString(), { maxRedirects: 0 })).status()).toBe(401);
+    await anon.dispose();
+
+    const resp = await page.request.get(shareUrl.toString(), { maxRedirects: 0 });
+    expect(resp.status()).toBe(200);
+    expect(resp.headers()['content-disposition'] ?? '').toMatch(/small\.txt/);
   });
 
-  test('GET /share/:token redirects to the download page', async ({ request }) => {
-    // Use the API to upload, then call the server function to get a share token.
-    // The Dioxus server function for generate_share_link is tested indirectly
-    // via the `/share/:token` redirect endpoint.
-    //
-    // We first need a real file_id, then craft a share token via REST.
+  test('download page exists for an uploaded file', async ({ request }) => {
     const uploadResp = await request.post('/api/upload', {
       multipart: {
         file: {

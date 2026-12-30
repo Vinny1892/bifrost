@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
-use super::{StorageBackend, StorageError};
+use super::{ByteStream, StorageBackend, StorageError};
 
 /// Stores files on the local filesystem under a configurable base directory.
 ///
@@ -44,10 +45,16 @@ impl LocalStorage {
 
     /// Resolves `key` to an absolute path inside [`base_path`].
     ///
-    /// Leading slashes are stripped and `..` segments are replaced with `__`
-    /// to prevent path traversal.
+    /// Keys are flattened to a single file name made of `[A-Za-z0-9._-]`
+    /// (anything else becomes `_`, and `..` becomes `__`), so a key can never
+    /// name a path outside the base directory.
     fn resolve(&self, key: &str) -> PathBuf {
-        let safe = key.trim_start_matches('/').replace("..", "__");
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect::<String>()
+            .replace("..", "__");
+        let safe = if safe.is_empty() { "_".to_owned() } else { safe };
         self.base_path.join(safe)
     }
 }
@@ -74,6 +81,63 @@ impl StorageBackend for LocalStorage {
                 StorageError::Io(e)
             }
         })
+    }
+
+    async fn put_stream(
+        &self,
+        key: &str,
+        mut stream: ByteStream<'_>,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, StorageError> {
+        let path = self.resolve(key);
+        // Write to a temp name and rename at the end, so a half-written file
+        // is never visible under the real key.
+        let tmp = path.with_extension("part");
+        let mut file = tokio::fs::File::create(&tmp).await?;
+
+        let result: Result<u64, StorageError> = async {
+            let mut written: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                written += chunk.len() as u64;
+                if let Some(max) = max_bytes {
+                    if written > max {
+                        return Err(StorageError::TooLarge(max));
+                    }
+                }
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+            Ok(written)
+        }
+        .await;
+
+        drop(file);
+        match result {
+            Ok(n) => {
+                tokio::fs::rename(&tmp, &path).await?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<(ByteStream<'static>, u64), StorageError> {
+        let path = self.resolve(key);
+        let file = tokio::fs::File::open(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound(key.to_owned())
+            } else {
+                StorageError::Io(e)
+            }
+        })?;
+        let size = file.metadata().await?.len();
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+        Ok((Box::pin(stream), size))
     }
 
     async fn delete(&self, key: &str) -> Result<(), StorageError> {
@@ -144,6 +208,44 @@ mod tests {
             resolved.starts_with(dir.path()),
             "resolved path escaped base dir: {resolved:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn keys_cannot_escape_base_dir() {
+        let dir = tempdir().unwrap();
+        let s = LocalStorage::new(dir.path()).await.unwrap();
+        for key in ["../../etc/passwd", "/etc/passwd", "a/../../b", "..\\..\\win.ini", ""] {
+            let resolved = s.resolve(key);
+            assert_eq!(resolved.parent(), Some(dir.path()), "{key:?} -> {resolved:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_stream_roundtrip_and_limit() {
+        let dir = tempdir().unwrap();
+        let s = LocalStorage::new(dir.path()).await.unwrap();
+
+        let chunks = vec![Ok(Bytes::from("hello ")), Ok(Bytes::from("world"))];
+        let n = s
+            .put_stream("k", Box::pin(futures_util::stream::iter(chunks)), Some(100))
+            .await
+            .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(s.get("k").await.unwrap(), Bytes::from("hello world"));
+
+        let (stream, size) = s.get_stream("k").await.unwrap();
+        assert_eq!(size, 11);
+        let body: Vec<Bytes> = stream.map(|c| c.unwrap()).collect().await;
+        assert_eq!(body.concat(), b"hello world");
+
+        let big = vec![Ok(Bytes::from(vec![0u8; 60])), Ok(Bytes::from(vec![0u8; 60]))];
+        let err = s
+            .put_stream("big", Box::pin(futures_util::stream::iter(big)), Some(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::TooLarge(100)));
+        assert!(matches!(s.get("big").await.unwrap_err(), StorageError::NotFound(_)));
+        assert!(!dir.path().join("big.part").exists());
     }
 
     #[tokio::test]

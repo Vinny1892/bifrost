@@ -5,6 +5,10 @@ on:
     branches: [master, main]
   pull_request:
 
+env:
+  # Must match the `dioxus` version in Cargo.lock (also ARG in Dockerfile).
+  DIOXUS_CLI_VERSION: 0.7.5
+
 jobs:
   test:
     name: Unit & integration tests
@@ -38,8 +42,14 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
+      # Pinned to the dioxus version in Cargo.lock (prebuilt binary via cargo-binstall).
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install dx CLI
-        run: curl -sSL https://dioxuslabs.com/install.sh | bash
+        run: cargo binstall --no-confirm --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
 
       - name: Build release bundle (server + WASM frontend)
         run: dx build --platform web --release
@@ -72,7 +82,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: e2e/package.json
+          cache-dependency-path: e2e/package-lock.json
 
       - name: Install Node dependencies
         working-directory: e2e
@@ -95,3 +105,63 @@ jobs:
           name: playwright-report
           path: e2e/playwright-report/
           retention-days: 7
+
+  docker:
+    name: Docker image (build + /healthz smoke test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build runtime image (default target)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
+          push: false
+          load: true
+          tags: hermes:ci
+          cache-from: type=gha,scope=hermes
+          cache-to: type=gha,scope=hermes,mode=max
+
+      - name: Build standalone image (nginx + certbot)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: standalone
+          build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
+          push: false
+          load: true
+          tags: hermes-standalone:ci
+          cache-from: type=gha,scope=hermes
+
+      - name: Run container with an empty volume and probe /healthz
+        run: |
+          docker volume create hermes_ci_data
+          docker run -d --name hermes-ci -p 8080:8080 \
+            -v hermes_ci_data:/var/lib/hermes \
+            -e BASE_URL=http://localhost:8080 \
+            hermes:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/healthz; then
+              echo; echo "healthz OK after ${i} tries"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "healthz never returned 200"
+          docker ps -a
+          docker logs hermes-ci
+          exit 1
+
+      - name: Check standalone nginx config renders
+        run: |
+          docker run --rm --entrypoint sh -e APP_DOMAIN= hermes-standalone:ci -c \
+            '/usr/local/bin/docker-entrypoint.sh true && cat /etc/nginx/nginx.conf | grep -E "client_max_body_size|limit_req "'
+
+      - name: Container logs
+        if: always()
+        run: docker logs hermes-ci || true

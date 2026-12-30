@@ -47,8 +47,10 @@ src/
     config.rs      — HermesConfig: loads hermes.toml + env-var overrides
     db.rs          — SQLite pool init + global pool accessor
     storage/       — StorageBackend trait, LocalStorage, S3Storage, StorageRouter
-    upload.rs      — POST /api/upload Axum handler + insert_test_file helper
-    download.rs    — GET /f/:file_id + GET /share/:token handlers
+    auth.rs        — Argon2, login lockout, session cookie, users, password change
+    upload.rs      — POST /api/upload (streaming, auth, size/quota limits)
+    download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
+    ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
     sessions.rs    — P2P session CRUD (create, get, close, purge)
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
     cleanup.rs     — background task: purge expired files & sessions hourly
@@ -61,19 +63,30 @@ assets/
 ### Route tree
 
 ```
-/                    → Home      (mode selector + FileUploader)
-/f/:file_id          → Download  (file info + download button)
-/receive/:session_id → Receive   (P2P receiver, boots webrtc.js)
+/login               → Login     (only public page; honours ?next=<path>)
+/                    → Home      (signed in: mode selector + FileUploader)
+/d/:file_id          → Download  (signed in: file info + download button)
+/receive/:session_id → Receive   (signed in: P2P receiver, boots webrtc.js)
+/settings            → Settings  (signed in: password; admins: users, quotas, config)
+```
+
+**Rule: links never work for whoever merely has them.** Every flow (file link,
+10-min share link, P2P receive link) requires a signed-in user; recipients get
+an account from an admin.
+
+```
 ```
 
 ### Server HTTP endpoints (custom Axum routes)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/upload` | Multipart upload → returns `{ file_id, download_url }` |
-| `GET`  | `/f/:file_id` | Stream file with `Content-Disposition: attachment` |
-| `GET`  | `/share/:token` | Resolve 10-min share link → 307 redirect to `/f/…` |
-| `GET`  | `/ws/signal/:session_id` | WebRTC signaling WebSocket relay |
+| `POST` | `/api/upload` | Signed in. Streaming multipart upload → `{ file_id, download_url: "/d/…" }`; 401/411/413 |
+| `GET`  | `/f/:file_id` | Signed in. Streams the file (`octet-stream`, attachment, nosniff); browsers without session → `/login?next=` |
+| `GET`  | `/share/:token` | Signed in. Streams the file behind a 10-min token (no redirect to the ID) |
+| `GET`  | `/api/ice-config?session=` | Signed in; ICE servers for a live P2P session (404 otherwise) |
+| `GET`  | `/ws/signal/:session_id` | Signed in; live sessions only, JSON signaling messages ≤ 64 KiB |
+| `GET`  | `/healthz` | 200 when the DB answers |
 
 ### Dioxus server functions (`src/api.rs`)
 
@@ -81,9 +94,21 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 
 | Function | Description |
 |----------|-------------|
-| `get_file_info(file_id)` | Returns `FileInfo` for the download page |
-| `generate_share_link(file_id)` | Creates a 10-min share token |
-| `create_p2p_session()` | Creates a signaling session, returns WS URL |
+| `login_user` / `logout_user` / `get_session_user` | Session via HttpOnly `hermes_session` cookie |
+| `change_password(current, new)` | Signed in; revokes the user's other sessions |
+| `list_users` / `create_user` / `delete_user` / `reset_user_password` / `set_user_quota` | Admin |
+| `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable; credentials never stored |
+| `get_file_info(file_id)` | Signed in; returns `FileInfo` for the download page |
+| `generate_share_link(file_id)` | Uploader or admin; 10-min share token |
+| `create_p2p_session()` | Signed in; creates a signaling session |
+
+### Authentication
+
+Login sets an HttpOnly, `SameSite=Lax` cookie (`Secure` when `cookie_secure`).
+Server functions read it via `FullstackContext::extract::<HeaderMap, _>()`
+(`api::guard`); Axum handlers via `server::auth::user_from_headers`.
+`localStorage` only holds UI hints (`hermes-auth`, `hermes-role`) — never the
+token. `AuthGuard` is UX only; every protected endpoint checks the cookie.
 
 ### State management
 
@@ -97,8 +122,8 @@ The Rust layer only handles signaling session lifecycle. The actual WebRTC conne
 
 - `startP2pSender(signalUrl)` — called from Dioxus `use_effect` on the Home page
 - `startP2pReceiver(sessionId)` — called on the Receive page
-- Stop-and-wait flow control: sender waits for `ack` per 64 KB chunk before sending the next
-- Fallback order: direct P2P → STUN NAT traversal → TURN relay
+- Binary 64 KB chunks over the DataChannel with `bufferedAmount` back-pressure; receiver confirms with `file-received`
+- ICE servers from `/api/ice-config` (falls back to public STUN); TURN when configured
 
 ### Cross-compilation notes
 
@@ -142,12 +167,13 @@ The primary configuration source is **`hermes.toml`** in the project root (or th
 ### hermes.toml sections
 
 ```toml
-[server]    host, port, base_url, log
+[server]    host, port, base_url, log, max_upload_size, cookie_secure
 [database]  url
 [admin]     email, password (optional; random if absent)
 [storage]   default_quota ("1GB" / "unlimited"), default_local_ratio (0–100)
 [storage.local]  path          # present = local backend enabled
-[storage.s3]     bucket, region, endpoint?, access_key_id, secret_access_key
+[storage.s3]     bucket, region, endpoint?, access_key_id, secret_access_key   # R2: region "auto"
+[turn]           cloudflare_key_id, cloudflare_api_token | urls, username, credential
 ```
 
 When both `[storage.local]` and `[storage.s3]` are present the `StorageRouter` distributes uploads according to `default_local_ratio` and per-user overrides in `user_storage_config`.
@@ -161,6 +187,10 @@ When both `[storage.local]` and `[storage.s3]` are present the `StorageRouter` d
 | `PORT` | `server.port` |
 | `BASE_URL` | `server.base_url` |
 | `RUST_LOG` | `server.log` |
+| `MAX_UPLOAD_SIZE` | `server.max_upload_size` |
+| `COOKIE_SECURE` | `server.cookie_secure` |
+| `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | `turn.cloudflare_key_id` / `turn.cloudflare_api_token` |
+| `TURN_URLS` (comma-separated) / `TURN_USERNAME` / `TURN_CREDENTIAL` | `turn.urls` / `turn.username` / `turn.credential` |
 | `DATABASE_URL` | `database.url` |
 | `ADMIN_EMAIL` | `admin.email` |
 | `ADMIN_PASSWORD` | `admin.password` |
