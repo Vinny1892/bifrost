@@ -145,6 +145,78 @@ fn clear_failures(key: &str) {
     FAILURES.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
 }
 
+// ── Per-IP login rate limit ───────────────────────────────────────────────────
+
+/// Login attempts (successful or not) allowed per client IP in [`IP_WINDOW`].
+pub const MAX_ATTEMPTS_PER_IP: usize = 5;
+pub const IP_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Sliding-window counter, kept in memory (the app runs as one replica).
+pub struct RateLimiter {
+    max: usize,
+    window: std::time::Duration,
+    hits: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>>,
+}
+
+impl RateLimiter {
+    pub fn new(max: usize, window: std::time::Duration) -> Self {
+        Self { max, window, hits: Default::default() }
+    }
+
+    /// Records an attempt by `key` at `now`; `false` once `key` already used
+    /// up its `max` attempts inside the window (rejected attempts don't count).
+    pub fn allow_at(&self, key: &str, now: std::time::Instant) -> bool {
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < self.window));
+        }
+        let q = map.entry(key.to_owned()).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+            q.pop_front();
+        }
+        if q.len() >= self.max {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    pub fn allow(&self, key: &str) -> bool {
+        self.allow_at(key, std::time::Instant::now())
+    }
+}
+
+static LOGIN_IP_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_ATTEMPTS_PER_IP, IP_WINDOW));
+
+/// Client IP as reported by the proxy chain: `CF-Connecting-IP` (set by
+/// Cloudflare) first, then the left-most `X-Forwarded-For` entry (Traefik
+/// only trusts it from Cloudflare's ranges). `None` when neither is present,
+/// i.e. the request did not come through the proxy (local runs, CI).
+pub fn client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
+    let parse = |v: &str| v.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string());
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse)
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .and_then(parse)
+        })
+}
+
+/// Per-IP login throttle: `false` means answer `429`. Requests without a
+/// proxy-reported IP are only covered by the per-e-mail lockout.
+pub fn login_allowed(headers: &axum::http::HeaderMap) -> bool {
+    match client_ip(headers) {
+        Some(ip) => LOGIN_IP_LIMITER.allow(&ip),
+        None => true,
+    }
+}
+
 /// Runs Argon2 verification off the async runtime, bounded by [`HASH_SLOTS`].
 async fn verify_password_bounded(password: String, hash: String) -> bool {
     let Ok(_permit) = HASH_SLOTS.acquire().await else {
@@ -569,5 +641,47 @@ mod tests {
 
         // wrong email
         assert!(login(&pool, "nobody@example.com", "pass").await.is_err());
+    }
+
+    #[test]
+    fn sixth_attempt_in_a_minute_is_rejected() {
+        let limiter = RateLimiter::new(MAX_ATTEMPTS_PER_IP, IP_WINDOW);
+        let t0 = std::time::Instant::now();
+        for i in 0..5 {
+            assert!(limiter.allow_at("203.0.113.7", t0 + std::time::Duration::from_secs(i)), "attempt {}", i + 1);
+        }
+        assert!(!limiter.allow_at("203.0.113.7", t0 + std::time::Duration::from_secs(5)), "6th attempt");
+        // Other IPs are unaffected.
+        assert!(limiter.allow_at("198.51.100.1", t0 + std::time::Duration::from_secs(5)));
+        // A minute after the first attempt one slot frees up again.
+        assert!(limiter.allow_at("203.0.113.7", t0 + std::time::Duration::from_secs(60)));
+        assert!(!limiter.allow_at("203.0.113.7", t0 + std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn client_ip_prefers_cloudflare_header() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        assert_eq!(client_ip(&h), None);
+        h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.9, 10.0.0.1"));
+        assert_eq!(client_ip(&h).as_deref(), Some("198.51.100.9"));
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(client_ip(&h).as_deref(), Some("203.0.113.7"));
+        // Garbage is ignored rather than used as a bucket key.
+        h.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(client_ip(&h).as_deref(), Some("198.51.100.9"));
+    }
+
+    #[test]
+    fn login_allowed_throttles_per_proxy_ip() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.66"));
+        for _ in 0..MAX_ATTEMPTS_PER_IP {
+            assert!(login_allowed(&h));
+        }
+        assert!(!login_allowed(&h));
+        // No proxy header: left to the per-e-mail lockout.
+        assert!(login_allowed(&HeaderMap::new()));
     }
 }

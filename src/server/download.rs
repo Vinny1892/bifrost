@@ -7,6 +7,8 @@
 //!   without revealing the file ID.
 //!
 //! **Both require a signed-in user**: a link alone never grants access.
+//! `/f/{file_id}` additionally serves only the uploader's own files (admins
+//! may fetch any); other users get `404`, so file IDs can't be probed.
 //! Without a session, browsers (`Accept: text/html`) are redirected to
 //! `/login?next=<path>` and come back after signing in; other clients get
 //! `401`. Both return `404 Not Found` when the resource has expired.
@@ -21,6 +23,7 @@ use uuid::Uuid;
 
 use super::storage::{BackendKind, StorageError};
 use super::upload::AppState;
+use crate::models::{Role, UserInfo};
 
 type HandlerError = (StatusCode, String);
 
@@ -33,34 +36,34 @@ fn internal(e: impl std::fmt::Display) -> HandlerError {
     (StatusCode::INTERNAL_SERVER_ERROR, "download failed, please try again".to_owned())
 }
 
-/// Rejects requests without a valid session: browsers go to the login page
-/// (and back to `path` afterwards), API clients get `401`.
-/// Returns the rejection response, or `None` when the session is valid.
-async fn reject_without_session(state: &AppState, headers: &HeaderMap, path: &str) -> Option<Response> {
-    if super::auth::user_from_headers(&state.db, headers).await.is_ok() {
-        return None;
+/// Resolves the session user. Without a valid session browsers go to the
+/// login page (and back to `path` afterwards) and API clients get `401`.
+async fn require_session(state: &AppState, headers: &HeaderMap, path: &str) -> Result<UserInfo, Box<Response>> {
+    if let Ok(user) = super::auth::user_from_headers(&state.db, headers).await {
+        return Ok(user);
     }
     let wants_html = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
-    Some(if wants_html {
+    Err(Box::new(if wants_html {
         Redirect::to(&format!("/login?next={path}")).into_response()
     } else {
         (StatusCode::UNAUTHORIZED, "not authenticated").into_response()
-    })
+    }))
 }
 
-/// Handles `GET /f/{file_id}` (signed-in users only).
+/// Handles `GET /f/{file_id}`: the uploader or an admin only.
 pub async fn download_handler(
     State(state): State<AppState>,
     Path(file_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(rejection) = reject_without_session(&state, &headers, &format!("/f/{file_id}")).await {
-        return rejection;
-    }
-    stream_file(&state, &file_id.to_string()).await.into_response()
+    let user = match require_session(&state, &headers, &format!("/f/{file_id}")).await {
+        Ok(user) => user,
+        Err(rejection) => return *rejection,
+    };
+    stream_file(&state, &file_id.to_string(), Some(&user)).await.into_response()
 }
 
 /// Handles `GET /share/{token}` (signed-in users only): downloads the file
@@ -74,8 +77,8 @@ pub async fn share_link_handler(
     if token.is_empty() || token.len() > 64 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return (StatusCode::NOT_FOUND, "link not found or expired").into_response();
     }
-    if let Some(rejection) = reject_without_session(&state, &headers, &format!("/share/{token}")).await {
-        return rejection;
+    if let Err(rejection) = require_session(&state, &headers, &format!("/share/{token}")).await {
+        return *rejection;
     }
     share_download(&state, &token).await.into_response()
 }
@@ -93,7 +96,8 @@ async fn share_download(state: &AppState, token: &str) -> Result<Response<Body>,
     .map_err(internal)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "link not found or expired".to_owned()))?;
 
-    stream_file(state, &file_id).await
+    // The token itself is the grant: any signed-in user holding it may download.
+    stream_file(state, &file_id, None).await
 }
 
 /// Handles `GET /healthz`: 200 when the database answers.
@@ -107,11 +111,13 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
     }
 }
 
-async fn stream_file(state: &AppState, file_id: &str) -> Result<Response<Body>, HandlerError> {
+/// Streams `file_id`. With `viewer = Some(user)`, only the uploader or an
+/// admin gets it; anyone else sees the same `404` as for a missing file.
+async fn stream_file(state: &AppState, file_id: &str, viewer: Option<&UserInfo>) -> Result<Response<Body>, HandlerError> {
     let now = chrono::Utc::now().to_rfc3339();
 
-    let (filename, storage_key, backend_str) = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT filename, storage_key, backend
+    let (filename, storage_key, backend_str, owner) = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT filename, storage_key, backend, user_id
          FROM files WHERE id = ? AND expires_at > ?",
     )
     .bind(file_id)
@@ -120,6 +126,12 @@ async fn stream_file(state: &AppState, file_id: &str) -> Result<Response<Body>, 
     .await
     .map_err(internal)?
     .ok_or_else(not_found)?;
+
+    if let Some(user) = viewer {
+        if !may_access(user, owner.as_deref()) {
+            return Err(not_found());
+        }
+    }
 
     let backend = BackendKind::from_db(&backend_str)
         .and_then(|kind| state.storage.backend_for(kind))
@@ -144,6 +156,12 @@ async fn stream_file(state: &AppState, file_id: &str) -> Result<Response<Body>, 
     );
 
     Ok((headers, Body::from_stream(stream)).into_response())
+}
+
+/// Owner-or-admin rule for stored files. Files without an owner (legacy rows)
+/// are admin-only.
+pub fn may_access(user: &UserInfo, owner: Option<&str>) -> bool {
+    user.role == Role::Admin || owner == Some(user.id.as_str())
 }
 
 /// `attachment; filename="ascii-fallback"; filename*=UTF-8''percent-encoded`

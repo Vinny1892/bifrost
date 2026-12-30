@@ -61,7 +61,8 @@ pub struct ServerConfig {
     pub port: u16,
     pub base_url: String,
     pub log: String,
-    /// Largest accepted upload body (e.g. `"2GB"`). `"unlimited"` disables the cap.
+    /// Largest accepted upload body (e.g. `"100MB"`). `"unlimited"` disables the cap.
+    /// Defaults to 100 MB, Cloudflare Free's request-size limit.
     pub max_upload_size: QuotaBytes,
     /// Mark the session cookie `Secure`. Defaults to `true` when `base_url`
     /// starts with `https://`.
@@ -229,6 +230,9 @@ fn default_local_ratio() -> u8 {
     100
 }
 
+/// Default per-file upload cap: 100 MB, Cloudflare Free's request limit.
+pub const DEFAULT_MAX_UPLOAD: u64 = 100 * 1_024 * 1_024;
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -236,7 +240,7 @@ impl Default for ServerConfig {
             port: 8080,
             base_url: "http://localhost:8080".to_owned(),
             log: "hermes=info".to_owned(),
-            max_upload_size: QuotaBytes::Bytes(2 * 1_024 * 1_024 * 1_024),
+            max_upload_size: QuotaBytes::Bytes(DEFAULT_MAX_UPLOAD),
             cookie_secure: None,
         }
     }
@@ -581,6 +585,12 @@ pub async fn db_set(pool: &SqlitePool, key: &str, value: &str) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_upload_cap_is_100mb() {
+        assert_eq!(ServerConfig::default().max_upload_size, QuotaBytes::Bytes(100 * 1_024 * 1_024));
+        assert_eq!(parse_quota_str("100MB").unwrap(), QuotaBytes::Bytes(DEFAULT_MAX_UPLOAD));
+    }
 
     #[test]
     fn parse_quota_unlimited() {

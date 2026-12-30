@@ -9,8 +9,9 @@ host     = "0.0.0.0"
 port     = 8080
 base_url = "http://localhost:8080"
 log      = "hermes=info"
-# Largest accepted upload ("2GB", "100MB", "unlimited").
-max_upload_size = "2GB"
+# Largest accepted upload ("2GB", "100MB", "unlimited"). 100MB is Cloudflare
+# Free's request limit; raise it only when nothing in front caps the body.
+max_upload_size = "100MB"
 # Secure flag on the session cookie. Defaults to true when base_url is https.
 # cookie_secure = true
 

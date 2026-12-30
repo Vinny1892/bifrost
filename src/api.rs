@@ -42,6 +42,15 @@ mod guard {
         FullstackContext::extract::<HeaderMap, _>().await
     }
 
+    /// `429 Too Many Requests` with a message for the user.
+    pub fn too_many(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 429,
+            details: None,
+        }
+    }
+
     /// The signed-in user and their session token.
     pub async fn current_user() -> Result<(UserInfo, String), ServerFnError> {
         let headers = headers().await?;
@@ -80,12 +89,16 @@ mod guard {
 /// in the HttpOnly cookie.
 #[server]
 pub async fn login_user(email: String, password: String) -> Result<LoginResponse, ServerFnError> {
+    if !crate::server::auth::login_allowed(&guard::headers().await?) {
+        return Err(guard::too_many("too many login attempts, try again in a minute"));
+    }
+
     let resp = crate::server::auth::login(crate::server::db::global_pool(), &email, &password)
         .await
         .map_err(|e| match e.to_string().as_str() {
             "invalid credentials" => ServerFnError::new("invalid email or password"),
             "too many attempts" => {
-                ServerFnError::new("too many failed attempts, try again in 15 minutes")
+                guard::too_many("too many failed attempts, try again in 15 minutes")
             }
             _ => guard::internal(e),
         })?;
@@ -195,18 +208,19 @@ pub async fn set_user_quota(user_id: String, quota: String) -> Result<(), Server
 
 // ── File info ─────────────────────────────────────────────────────────────────
 
-/// Returns lightweight metadata for a file by ID (signed-in users only).
+/// Returns lightweight metadata for a file by ID: the uploader or an admin
+/// only (anyone else gets the same "not found" as for a missing file).
 #[server]
 pub async fn get_file_info(file_id: String) -> Result<FileInfo, ServerFnError> {
     use chrono::Utc;
 
-    guard::current_user().await?;
+    let (user, _) = guard::current_user().await?;
 
     let pool = crate::server::db::global_pool();
     let now = Utc::now().to_rfc3339();
 
-    let row = sqlx::query_as::<_, (String, i64, String, String)>(
-        "SELECT filename, size, mime_type, expires_at
+    let row = sqlx::query_as::<_, (String, i64, String, String, Option<String>)>(
+        "SELECT filename, size, mime_type, expires_at, user_id
          FROM files WHERE id = ? AND expires_at > ?",
     )
     .bind(&file_id)
@@ -214,6 +228,7 @@ pub async fn get_file_info(file_id: String) -> Result<FileInfo, ServerFnError> {
     .fetch_optional(pool)
     .await
     .map_err(guard::internal)?
+    .filter(|row| crate::server::download::may_access(&user, row.4.as_deref()))
     .ok_or_else(|| ServerFnError::new("file not found or expired"))?;
 
     let expires_at = row
