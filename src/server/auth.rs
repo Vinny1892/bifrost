@@ -194,7 +194,7 @@ static LOGIN_IP_LIMITER: std::sync::LazyLock<RateLimiter> =
 /// only trusts it from Cloudflare's ranges). `None` when neither is present,
 /// i.e. the request did not come through the proxy (local runs, CI).
 pub fn client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
-    let parse = |v: &str| v.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string());
+    let parse = |v: &str| v.trim().parse::<std::net::IpAddr>().ok().map(ip_bucket);
     headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
@@ -210,10 +210,28 @@ pub fn client_ip(headers: &axum::http::HeaderMap) -> Option<String> {
 
 /// Per-IP login throttle: `false` means answer `429`. Requests without a
 /// proxy-reported IP are only covered by the per-e-mail lockout.
+/// IPv6 clients are bucketed by /64 (see [`ip_bucket`]).
 pub fn login_allowed(headers: &axum::http::HeaderMap) -> bool {
     match client_ip(headers) {
         Some(ip) => LOGIN_IP_LIMITER.allow(&ip),
         None => true,
+    }
+}
+
+/// Rate-limit/lockout bucket key for one client address. A subscriber
+/// normally owns a whole IPv6 /64 and can rotate through it freely, so IPv6
+/// collapses to its /64; IPv4-mapped IPv6 collapses to the IPv4 address.
+fn ip_bucket(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                let net = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                format!("{net}/64")
+            }
+        },
     }
 }
 
@@ -689,6 +707,45 @@ mod tests {
         // Garbage is ignored rather than used as a bucket key.
         h.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
         assert_eq!(client_ip(&h).as_deref(), Some("198.51.100.9"));
+    }
+
+    #[test]
+    fn client_ip_buckets_ipv6_by_slash64() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let key = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("cf-connecting-ip", HeaderValue::from_static(v));
+            client_ip(&h)
+        };
+        // Rotating the interface id inside one /64 lands in the same bucket.
+        assert_eq!(key("2001:db8:1:2::1").as_deref(), Some("2001:db8:1:2::/64"));
+        assert_eq!(key("2001:db8:1:2:dead:beef:0:7"), key("2001:db8:1:2::1"));
+        // A different /64 is a different client.
+        assert_ne!(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"));
+        // IPv4-mapped IPv6 is the IPv4 client.
+        assert_eq!(key("::ffff:203.0.113.7").as_deref(), Some("203.0.113.7"));
+    }
+
+    #[test]
+    fn login_allowed_throttles_a_whole_ipv6_slash64() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let addrs = [
+            "2001:db8:66:1::1",
+            "2001:db8:66:1::2",
+            "2001:db8:66:1::3",
+            "2001:db8:66:1::4",
+            "2001:db8:66:1::5",
+            "2001:db8:66:1::6",
+        ];
+        let mut allowed = 0;
+        for a in addrs {
+            let mut h = HeaderMap::new();
+            h.insert("cf-connecting-ip", HeaderValue::from_static(a));
+            if login_allowed(&h) {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, MAX_ATTEMPTS_PER_IP);
     }
 
     #[test]
