@@ -143,38 +143,25 @@ fn AuthGuard() -> Element {
 
 #[component]
 fn Navbar() -> Element {
-    let mut is_light = use_signal(|| {
+    // Start from the server-rendered state and read the localStorage hints
+    // only after hydration: a signal initialised differently on the client is
+    // never patched into the hydrated DOM, so the buttons stayed hidden on any
+    // full page load.
+    let mut is_light = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut is_admin = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut is_authed = use_signal(|| false);
+
+    use_effect(move || {
         #[cfg(target_arch = "wasm32")]
         {
-            web_sys::window()
-                .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("bifrost-theme").ok().flatten())
-                .map(|v| v == "light")
-                .unwrap_or(false)
+            let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+            let get = |k: &str| storage.as_ref().and_then(|s| s.get_item(k).ok().flatten());
+            is_light.set(get("bifrost-theme").as_deref() == Some("light"));
+            is_admin.set(get("bifrost-role").as_deref() == Some("ADMIN"));
+            is_authed.set(has_auth_hint());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        { false }
-    });
-
-    let is_admin = use_signal(|| {
-        #[cfg(target_arch = "wasm32")]
-        {
-            web_sys::window()
-                .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("bifrost-role").ok().flatten())
-                .map(|r| r == "ADMIN")
-                .unwrap_or(false)
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        { false }
-    });
-
-    #[allow(unused_variables)]
-    let is_authed = use_signal(|| {
-        #[cfg(target_arch = "wasm32")]
-        { has_auth_hint() }
-        #[cfg(not(target_arch = "wasm32"))]
-        { false }
     });
 
     let logout = move |_| {

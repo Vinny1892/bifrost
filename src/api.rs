@@ -25,6 +25,7 @@ use crate::models::{
 pub const NOT_AUTHENTICATED: &str = "not authenticated";
 
 /// Message returned when a signed-in non-admin calls an admin function.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const ADMIN_ONLY: &str = "admin only";
 
 #[cfg(feature = "server")]
