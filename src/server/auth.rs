@@ -191,7 +191,7 @@ pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<Log
     clear_failures(&key);
 
     let role_str: String = row.get("role");
-    let role = Role::try_from(role_str.as_str()).map_err(|e| anyhow!(e))?;
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
     let user_id: String = row.get("id");
     let email_out: String = row.get("email");
 
@@ -418,7 +418,7 @@ pub async fn list_users(pool: &SqlitePool) -> Result<Vec<UserSummary>> {
             Ok(UserSummary {
                 id: r.get("id"),
                 email: r.get("email"),
-                role: Role::try_from(role.as_str()).map_err(|e| anyhow!(e))?,
+                role: role.parse::<Role>().map_err(|e| anyhow!(e))?,
                 created_at: r.get("created_at"),
                 used_bytes: r.get::<i64, _>("used"),
                 quota_bytes: r.get::<Option<i64>, _>("quota_bytes"),
@@ -486,7 +486,7 @@ pub async fn validate_session(pool: &SqlitePool, token: &str) -> Result<UserInfo
     .ok_or_else(|| anyhow!("session not found or expired"))?;
 
     let role_str: String = row.get("role");
-    let role = Role::try_from(role_str.as_str()).map_err(|e| anyhow!(e))?;
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
 
     Ok(UserInfo {
         id: row.get("id"),
