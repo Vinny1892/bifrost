@@ -97,6 +97,11 @@ path = "tests/config.rs"
 required-features = ["server"]
 
 [[test]]
+name = "csrf"
+path = "tests/csrf.rs"
+required-features = ["server"]
+
+[[test]]
 name = "auth"
 path = "tests/auth.rs"
 required-features = ["server"]

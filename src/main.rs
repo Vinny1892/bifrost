@@ -234,9 +234,16 @@ async fn run_server() {
 
     // Dioxus fullstack router: serves assets, server functions, and SSR fallback.
     // We merge the API router FIRST so those routes take priority.
+    // The CSRF guard wraps everything (server functions included): unsafe
+    // requests and WebSocket upgrades from another origin get 403.
+    let csrf = server::csrf::CsrfConfig::from_base_url(&cfg.server.base_url);
+    if csrf.allowed_origin.is_none() {
+        tracing::warn!("server.base_url is not an http(s) URL; CSRF guard only accepts the Host origin");
+    }
     let router = Router::new()
         .serve_dioxus_application(ServeConfig::new(), App)
-        .merge(api_router);
+        .merge(api_router)
+        .layer(axum::middleware::from_fn_with_state(csrf, server::csrf::csrf_guard));
 
     // `fullstack_address_or_localhost` reads IP/PORT set by `dx serve`.
     // In production (no dx), it falls back to IP/PORT env vars or 127.0.0.1:8080.
