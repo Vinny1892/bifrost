@@ -1,7 +1,7 @@
 //! Cloudflare integrations configured at runtime from Settings → Integrations:
 //! R2 storage (S3 API) and Realtime TURN.
 //!
-//! * Values set in `hermes.toml` / env vars win and are shown read-only.
+//! * Values set in `bifrost.toml` / env vars win and are shown read-only.
 //! * Otherwise an admin saves them in the UI. They are stored in
 //!   `server_config` — inside the SQLCipher-encrypted database — and applied
 //!   immediately, without a restart.

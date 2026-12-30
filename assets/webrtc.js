@@ -17,7 +17,7 @@
  *   offer {sdp} · answer {sdp} · ice-candidate {candidate}
  *   server → peer: peer-joined (receiver arrived) · bye (the other peer left)
  *
- * DataChannel "hermes-file" (ordered, reliable, binaryType = "arraybuffer"):
+ * DataChannel "bifrost-file" (ordered, reliable, binaryType = "arraybuffer"):
  *   S→R text    { type: "file-start", name, size, mime }
  *   R→S text    { type: "ready" }  |  { type: "reject", reason }
  *   S→R binary  ArrayBuffer chunks of ≤ 64 KB, paced by bufferedAmount
@@ -295,7 +295,7 @@ async function setupSenderPeer() {
 
   const iceServers = await sender.icePromise;
   const pc = new RTCPeerConnection({ iceServers });
-  const channel = pc.createDataChannel("hermes-file", { ordered: true });
+  const channel = pc.createDataChannel("bifrost-file", { ordered: true });
   channel.binaryType = "arraybuffer";
   channel.bufferedAmountLowThreshold = BUFFER_LOW;
   sender.pc = pc;

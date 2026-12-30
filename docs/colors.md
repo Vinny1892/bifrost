@@ -1,4 +1,4 @@
-# Hermes — Paleta de Cores
+# Bifrost — Paleta de Cores
 
 ## Tema Escuro (padrão)
 

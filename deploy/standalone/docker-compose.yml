@@ -1,4 +1,4 @@
-# Hermes standalone: app + nginx + Let's Encrypt (certbot) in one container.
+# Bifrost standalone: app + nginx + Let's Encrypt (certbot) in one container.
 #
 #   cp ../.env.example .env   # fill in APP_DOMAIN, LETSENCRYPT_EMAIL, ...
 #   docker compose up -d --build
@@ -7,7 +7,7 @@
 # set there; unset ones stay unset in the container.
 
 services:
-  hermes:
+  bifrost:
     build:
       context: ../..
       dockerfile: Dockerfile
@@ -17,11 +17,11 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      DATABASE_URL: "sqlite:/var/lib/hermes/hermes.db"
+      DATABASE_URL: "sqlite:/var/lib/bifrost/bifrost.db"
       # Encrypts the whole database (SQLCipher). Required; keep a copy outside the server.
-      HERMES_DB_KEY: "${HERMES_DB_KEY:?set HERMES_DB_KEY in .env (openssl rand -hex 32)}"
-      STORAGE_DIR: "/var/lib/hermes/uploads"
-      RUST_LOG: "${RUST_LOG:-hermes=info}"
+      BIFROST_DB_KEY: "${BIFROST_DB_KEY:?set BIFROST_DB_KEY in .env (openssl rand -hex 32)}"
+      STORAGE_DIR: "/var/lib/bifrost/uploads"
+      RUST_LOG: "${RUST_LOG:-bifrost=info}"
       # Domain for the certificate; BASE_URL defaults to https://$APP_DOMAIN.
       APP_DOMAIN: "${APP_DOMAIN:?set APP_DOMAIN in .env}"
       LETSENCRYPT_EMAIL: "${LETSENCRYPT_EMAIL:?set LETSENCRYPT_EMAIL in .env}"
@@ -49,11 +49,11 @@ services:
       NGINX_UPLOAD_RATE:
       NGINX_UPLOAD_BURST:
     volumes:
-      - hermes_data:/var/lib/hermes
-      - hermes_certs:/etc/letsencrypt
-      - hermes_acme:/var/www/certbot
+      - bifrost_data:/var/lib/bifrost
+      - bifrost_certs:/etc/letsencrypt
+      - bifrost_acme:/var/www/certbot
 
 volumes:
-  hermes_data:
-  hermes_certs:
-  hermes_acme:
+  bifrost_data:
+  bifrost_certs:
+  bifrost_acme:

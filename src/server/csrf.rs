@@ -4,7 +4,7 @@
 //! The session cookie is `SameSite=Lax`, which only stops *cross-site*
 //! requests. Every sibling subdomain of the registrable domain (for example
 //! any `*.vinny.dev.br`) is *same-site*, so the browser still attaches the
-//! cookie to requests it makes to Hermes. A `text/plain` POST is a CORS
+//! cookie to requests it makes to Bifrost. A `text/plain` POST is a CORS
 //! "simple request" (no preflight), and a WebSocket upgrade is never
 //! preflighted, so without this layer a page on any sibling origin could call
 //! admin server functions or join signaling sessions as the signed-in user.

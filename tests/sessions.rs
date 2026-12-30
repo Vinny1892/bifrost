@@ -6,14 +6,14 @@
 //! Each test uses an in-memory SQLite database so tests are fully isolated
 //! and do not require a database file on disk.
 
-use hermes::server::{
+use bifrost::server::{
     db::test_pool,
     sessions::{
         close_session, create_session, get_active_session, mark_handshaking,
         purge_expired_sessions,
     },
 };
-use hermes::models::SessionState;
+use bifrost::models::SessionState;
 use uuid::Uuid;
 
 const BASE: &str = "http://localhost:8080";

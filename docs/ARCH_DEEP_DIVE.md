@@ -1,11 +1,11 @@
 ---
-title: "Hermes: Architectural Deep-Dive"
+title: "Bifrost: Architectural Deep-Dive"
 description: "In-depth look at the system design, WebRTC signaling, and the Dioxus-Axum bridge."
 ---
 
-# 🏗️ Hermes Architectural Deep-Dive
+# 🏗️ Bifrost Architectural Deep-Dive
 
-Hermes is designed as a hybrid file-sharing platform that balances privacy (P2P) with availability (Server-side storage).
+Bifrost is designed as a hybrid file-sharing platform that balances privacy (P2P) with availability (Server-side storage).
 
 ## 🌍 Philosophy: Hybrid Delivery
 
@@ -26,7 +26,7 @@ The `SignalingRegistry` `(src/server/signaling.rs:44)` manages in-memory session
 > - **Trade-offs**: Simple to implement, but sessions are lost on server restart. Given sessions only last for the duration of a transfer, this is acceptable.
 
 ### 2. Custom Chunking Protocol
-To ensure reliability over WebRTC (which can have UDP-like characteristics if not configured properly), Hermes implements a **stop-and-wait** mechanism.
+To ensure reliability over WebRTC (which can have UDP-like characteristics if not configured properly), Bifrost implements a **stop-and-wait** mechanism.
 
 > **Code Citation**: `(assets/webrtc.js:15)`
 > ```javascript
@@ -74,7 +74,7 @@ sequenceDiagram
 
 ## 🗄️ Storage Engine abstraction
 
-Hermes abstracts the storage via the `StorageBackend` trait `(src/server/storage/mod.rs:10)`.
+Bifrost abstracts the storage via the `StorageBackend` trait `(src/server/storage/mod.rs:10)`.
 
 ```rust
 #[async_trait]

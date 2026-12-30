@@ -1,8 +1,8 @@
-# GEMINI.md — Hermes Project Context
+# GEMINI.md — Bifrost Project Context
 
 ## Project Overview
 
-**Hermes** is a fullstack file-sharing application built with **Rust** and **Dioxus 0.7**. It provides two primary methods for sharing files:
+**Bifrost** is a fullstack file-sharing application built with **Rust** and **Dioxus 0.7**. It provides two primary methods for sharing files:
 1.  **Server-based Upload/Download:** Files are uploaded to the server via multipart POST requests and stored locally. They are served via streaming and managed with a 7-day TTL.
 2.  **P2P Transfer (WebRTC):** Direct peer-to-peer file transfer using WebRTC DataChannels, with the server acting only as a signaling relay.
 

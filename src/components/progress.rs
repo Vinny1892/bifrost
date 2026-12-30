@@ -18,7 +18,7 @@ pub struct ProgressBarProps {
 ///
 /// ```rust
 /// # use dioxus::prelude::*;
-/// # use hermes::components::progress::ProgressBar;
+/// # use bifrost::components::progress::ProgressBar;
 /// rsx! {
 ///     ProgressBar { value: 0.6, label: Some("60%".to_owned()) }
 /// };

@@ -1,4 +1,4 @@
-# Hermes deployment guide
+# Bifrost deployment guide
 
 One `Dockerfile` with named targets builds every deployment. The build runs
 `dx build --platform web --release` (dioxus-cli pinned to 0.7.10, matching
@@ -7,10 +7,10 @@ the server binary.
 
 | Target | What it is | Used by |
 |---|---|---|
-| `runtime` (default) | Hermes alone on port 8080, non-root (UID/GID 999) | `deploy/cloudflare/` (behind Cloudflare Tunnel), any reverse proxy |
-| `standalone` | Hermes + nginx + certbot (Let's Encrypt) on 80/443 | `deploy/standalone/` (single VPS) |
+| `runtime` (default) | Bifrost alone on port 8080, non-root (UID/GID 999) | `deploy/cloudflare/` (behind Cloudflare Tunnel), any reverse proxy |
+| `standalone` | Bifrost + nginx + certbot (Let's Encrypt) on 80/443 | `deploy/standalone/` (single VPS) |
 
-All state lives in the `/var/lib/hermes` volume: `hermes.db` (SQLite, created
+All state lives in the `/var/lib/bifrost` volume: `bifrost.db` (SQLite, created
 on first boot, WAL mode) and `uploads/` (local backend). Migrations are
 embedded in the binary and run at startup. `GET /healthz` returns `200 ok`
 when the database answers; the image's `HEALTHCHECK` uses it.
@@ -24,14 +24,14 @@ it in. Never commit the real `.env`. The essentials:
 
 | Variable | Why |
 |---|---|
-| `HERMES_DB_KEY` | **Required.** The whole SQLite database is encrypted with it (SQLCipher, AES-256): users, sessions, file metadata and the Cloudflare tokens you save in Settings. Generate once with `openssl rand -hex 32` (at least 32 characters). Keep a copy outside the server: without it the database and its backups cannot be read. Changing it is not supported. |
+| `BIFROST_DB_KEY` | **Required.** The whole SQLite database is encrypted with it (SQLCipher, AES-256): users, sessions, file metadata and the Cloudflare tokens you save in Settings. Generate once with `openssl rand -hex 32` (at least 32 characters). Keep a copy outside the server: without it the database and its backups cannot be read. Changing it is not supported. |
 | `BASE_URL` | Public `https://` URL. |
 | `COOKIE_SECURE=true` | The session cookie is `HttpOnly; SameSite=Lax`, and with this also `Secure`. Defaults to true when `BASE_URL` is https. |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin, created only when the database has no users. If the password is unset, a random one is generated and printed **once** in the log (`docker logs`). A password you set is never logged. |
 | `MAX_UPLOAD_SIZE` | Per-file cap (default `100MB`, binary units: Cloudflare Free's own request limit). Raise it only when no proxy caps the body. |
 
 An existing unencrypted database (from an older version) is encrypted in place
-on the first boot with `HERMES_DB_KEY`.
+on the first boot with `BIFROST_DB_KEY`.
 
 After the first login, go to **Settings** to change your password, create
 users (only admins can), set per-user quotas and the default quota, and
@@ -41,9 +41,9 @@ connect Cloudflare (next sections).
 
 1. In the Cloudflare dashboard, go to **R2 → Create bucket**.
 2. Go to **R2 → Manage API tokens → Create API token**, with *Object Read & Write* on that bucket.
-3. In Hermes, open **Settings → Integrations → Cloudflare R2 storage**. Fill in the account ID (or the full `https://…r2.cloudflarestorage.com` endpoint), the bucket, the access key ID and the secret, then click **Test & save**.
+3. In Bifrost, open **Settings → Integrations → Cloudflare R2 storage**. Fill in the account ID (or the full `https://…r2.cloudflarestorage.com` endpoint), the bucket, the access key ID and the secret, then click **Test & save**.
 
-- Hermes writes, reads back and deletes a tiny object before saving, so wrong credentials are refused and never break uploads.
+- Bifrost writes, reads back and deletes a tiny object before saving, so wrong credentials are refused and never break uploads.
 - Once saved, the R2 backend is active immediately, with no restart.
 - The credentials are stored in the encrypted database. The secret is write-only: it is never shown again. Leave the field empty to keep it when changing other fields.
 - **Send all to R2** makes every new upload go to R2. Otherwise the local/R2 ratio splits each user's quota, and that choice survives restarts.
@@ -61,9 +61,9 @@ Direct WebRTC fails behind symmetric NAT or CGNAT (mobile networks, many
 corporate networks). A TURN relay fixes that.
 
 1. In the dashboard, go to **Realtime → TURN Server → Create**.
-2. In Hermes, open **Settings → Integrations → Cloudflare TURN**. Fill in the key ID and API token, then click **Test & save**.
+2. In Bifrost, open **Settings → Integrations → Cloudflare TURN**. Fill in the key ID and API token, then click **Test & save**.
 
-Hermes asks Cloudflare for credentials before saving, and the relay is active
+Bifrost asks Cloudflare for credentials before saving, and the relay is active
 immediately.
 
 Peers call `GET /api/ice-config?session=<id>`, and the server generates
@@ -88,8 +88,8 @@ cp ../.env.example .env   # fill in, including CLOUDFLARE_TUNNEL_TOKEN
 docker compose up -d --build
 ```
 
-The tunnel container starts only after Hermes is healthy. Point the tunnel's
-public hostname at `http://hermes:8080`.
+The tunnel container starts only after Bifrost is healthy. Point the tunnel's
+public hostname at `http://bifrost:8080`.
 
 ### Standalone VPS (nginx + Let's Encrypt)
 
@@ -99,7 +99,7 @@ cp ../.env.example .env   # APP_DOMAIN, LETSENCRYPT_EMAIL, ...
 docker compose up -d --build
 ```
 
-nginx in front of Hermes adds:
+nginx in front of Bifrost adds:
 - request-rate limits on `/api/` (server functions, including login) and on `/api/upload`;
 - `client_max_body_size` derived from `MAX_UPLOAD_SIZE`;
 - no request buffering for uploads;
@@ -108,8 +108,8 @@ nginx in front of Hermes adds:
 ### Plain container
 
 ```sh
-docker build -t hermes .
-docker run -d -p 8080:8080 -v hermes-data:/var/lib/hermes --env-file .env hermes
+docker build -t bifrost .
+docker run -d -p 8080:8080 -v bifrost-data:/var/lib/bifrost --env-file .env bifrost
 ```
 
 Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
@@ -124,7 +124,7 @@ Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
   - `/share/<token>`, which downloads the file for 10 minutes without revealing the file ID;
   - `/receive/<session>` (P2P receiver), plus the signaling WebSocket and `/api/ice-config`.
 - **Recipients need an account.** An admin creates it under Settings → Users. Opening a link while logged out sends the browser to `/login?next=<link>`, and after signing in it returns to the link. Scripts get `401`.
-- **Downloads** are always `application/octet-stream` + `attachment` + `nosniff` + a sandbox CSP, so uploaded HTML/SVG never renders on the Hermes origin.
+- **Downloads** are always `application/octet-stream` + `attachment` + `nosniff` + a sandbox CSP, so uploaded HTML/SVG never renders on the Bifrost origin.
 - **Login:**
   - After 5 failures for the same e-mail, that e-mail is locked for 15 minutes.
   - Argon2 runs at most 4 at a time.
@@ -144,11 +144,19 @@ Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
 sh deploy/backup.sh <container-name> ./backups
 ```
 
-This runs `hermes backup` inside the container: an online, consistent copy of
-the database, still encrypted with the same `HERMES_DB_KEY`. It also makes a
-tarball of `uploads/` (local files are not encrypted by Hermes). Objects in R2 are not
+This runs `bifrost backup` inside the container: an online, consistent copy of
+the database, still encrypted with the same `BIFROST_DB_KEY`. It also makes a
+tarball of `uploads/` (local files are not encrypted by Bifrost). Objects in R2 are not
 included: back up the bucket separately if needed. The header of
 `deploy/backup.sh` explains how to restore.
+
+### Upgrading from Hermes (pre-rename)
+
+The project was renamed Hermes → Bifrost and the old names are gone:
+rename `HERMES_DB_KEY` → `BIFROST_DB_KEY` (same value) and `HERMES_CONFIG` →
+`BIFROST_CONFIG`, mount the data volume at `/var/lib/bifrost` and, to keep the
+old file, set `DATABASE_URL=sqlite:/var/lib/bifrost/hermes.db`. The session
+cookie is now `bifrost_session`: everyone signs in once more.
 
 ### Cleanup
 
@@ -159,5 +167,5 @@ A background task runs at startup and then hourly. It deletes:
 ### Manual TLS renewal (standalone)
 
 ```sh
-docker compose exec hermes /usr/local/bin/certbot-renew.sh
+docker compose exec bifrost /usr/local/bin/certbot-renew.sh
 ```

@@ -22,7 +22,7 @@ pub fn Login() -> Element {
     {
         let already_logged_in = web_sys::window()
             .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("hermes-auth").ok().flatten())
+            .and_then(|s| s.get_item("bifrost-auth").ok().flatten())
             .is_some();
         if already_logged_in {
             if let Some(win) = web_sys::window() {
@@ -42,7 +42,7 @@ pub fn Login() -> Element {
     // Sync button icon with the theme already applied by THEME_INIT
     use_effect(move || {
         spawn(async move {
-            let mut ev = eval("dioxus.send(localStorage.getItem('hermes-theme')==='light');");
+            let mut ev = eval("dioxus.send(localStorage.getItem('bifrost-theme')==='light');");
             if let Ok(light) = ev.recv::<bool>().await {
                 is_light.set(light);
             }
@@ -59,7 +59,7 @@ pub fn Login() -> Element {
                 ("document.documentElement.removeAttribute('data-theme')", "dark")
             };
             let js = format!(
-                "const a=()=>{{ {set_theme}; localStorage.setItem('hermes-theme','{store_val}'); }};\
+                "const a=()=>{{ {set_theme}; localStorage.setItem('bifrost-theme','{store_val}'); }};\
                  document.startViewTransition ? document.startViewTransition(a) : a();"
             );
             let _ = eval(&js);
@@ -88,9 +88,9 @@ pub fn Login() -> Element {
                     // server; localStorage only keeps UI hints (never secrets).
                     #[cfg(target_arch = "wasm32")]
                     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-                        let _ = storage.set_item("hermes-auth", "1");
-                        let _ = storage.set_item("hermes-role", resp.role.as_str());
-                        let _ = storage.set_item("hermes-email", &resp.email);
+                        let _ = storage.set_item("bifrost-auth", "1");
+                        let _ = storage.set_item("bifrost-role", resp.role.as_str());
+                        let _ = storage.set_item("bifrost-email", &resp.email);
                     }
                     drop(resp);
                     // Back to the link that sent the user here (server routes
@@ -163,7 +163,7 @@ pub fn Login() -> Element {
 
             // ── Brand mark (replaces navbar on the login page) ──────────────
             div { class: "flex items-center gap-0 z-[1] [animation:fade-up_0.35s_ease_both]",
-                span { class: "login-brand-name", "HERMES" }
+                span { class: "login-brand-name", "BIFROST" }
                 span { class: "navbar-brand-cursor" }
             }
             p { class: "text-[0.75rem] tracking-[0.2em] uppercase text-[var(--text-muted)] z-[1] [animation:fade-up_0.35s_ease_0.05s_both]", "P2P SECURE FILE TRANSFER" }
@@ -247,13 +247,13 @@ pub fn Login() -> Element {
                 }
 
                 div { class: "mt-10 pt-[1.4rem] border-t border-[var(--border)] text-[0.68rem] tracking-[0.2em] uppercase text-[var(--text-muted)] opacity-45 text-center [animation:fade-up_0.4s_ease_0.35s_both]",
-                    "HERMES // SECURE FILE TRANSFER PROTOCOL"
+                    "BIFROST // SECURE FILE TRANSFER PROTOCOL"
                 }
             }
 
             // ── Page footer ─────────────────────────────────────────────────
             footer { class: "text-[0.65rem] tracking-[0.18em] uppercase text-[var(--text-muted)] opacity-30 z-[1] [animation:fade-up_0.4s_ease_0.4s_both]",
-                "© 2026 HERMES"
+                "© 2026 BIFROST"
             }
         }
     }

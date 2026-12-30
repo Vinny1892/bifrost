@@ -20,7 +20,7 @@ use super::{ByteStream, StorageBackend, StorageError};
 ///
 /// ```rust,no_run
 /// # #[tokio::main] async fn main() {
-/// use hermes::server::storage::LocalStorage;
+/// use bifrost::server::storage::LocalStorage;
 /// let storage = LocalStorage::new("storage/uploads").await.unwrap();
 /// # }
 /// ```
@@ -160,7 +160,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let s = LocalStorage::new(dir.path()).await.unwrap();
 
-        let data = Bytes::from("hello, hermes!");
+        let data = Bytes::from("hello, bifrost!");
         s.put("hello.txt", data.clone()).await.unwrap();
 
         let retrieved = s.get("hello.txt").await.unwrap();

@@ -15,8 +15,8 @@ http {
     }
 
     # Per-client rate limits (rates come from env, see docker-entrypoint.sh).
-    limit_req_zone $binary_remote_addr zone=hermes_api:10m rate=${NGINX_API_RATE};
-    limit_req_zone $binary_remote_addr zone=hermes_upload:10m rate=${NGINX_UPLOAD_RATE};
+    limit_req_zone $binary_remote_addr zone=bifrost_api:10m rate=${NGINX_API_RATE};
+    limit_req_zone $binary_remote_addr zone=bifrost_upload:10m rate=${NGINX_UPLOAD_RATE};
     limit_req_status 429;
 
     sendfile on;
@@ -51,7 +51,7 @@ http {
         ssl_certificate /etc/letsencrypt/live/${CERTBOT_CERT_NAME}/fullchain.pem;
         ssl_certificate_key /etc/letsencrypt/live/${CERTBOT_CERT_NAME}/privkey.pem;
         ssl_session_timeout 1d;
-        ssl_session_cache shared:HermesSSL:10m;
+        ssl_session_cache shared:BifrostSSL:10m;
         ssl_session_tickets off;
         ssl_protocols TLSv1.2 TLSv1.3;
         ssl_prefer_server_ciphers off;
@@ -67,7 +67,7 @@ http {
         # Multipart upload: streamed straight to the app (no temp file in nginx),
         # body limit aligned with MAX_UPLOAD_SIZE, long timeouts for big files.
         location = /api/upload {
-            limit_req zone=hermes_upload burst=${NGINX_UPLOAD_BURST} nodelay;
+            limit_req zone=bifrost_upload burst=${NGINX_UPLOAD_BURST} nodelay;
             client_max_body_size ${NGINX_CLIENT_MAX_BODY_SIZE};
             proxy_request_buffering off;
             proxy_pass http://127.0.0.1:${APP_PORT};
@@ -83,7 +83,7 @@ http {
 
         # Dioxus server functions (default `#[server]` prefix is /api).
         location /api/ {
-            limit_req zone=hermes_api burst=${NGINX_API_BURST} nodelay;
+            limit_req zone=bifrost_api burst=${NGINX_API_BURST} nodelay;
             proxy_pass http://127.0.0.1:${APP_PORT};
             proxy_http_version 1.1;
             proxy_set_header Host $host;

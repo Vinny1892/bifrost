@@ -4,7 +4,7 @@
 //!
 //!   cargo test --features server --test db
 
-use hermes::server::db::{backup_to, init_db, validate_key};
+use bifrost::server::db::{backup_to, init_db, validate_key};
 use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection};
 use tempfile::tempdir;
 
@@ -21,7 +21,7 @@ async fn count_users(pool: &sqlx::SqlitePool) -> i64 {
 #[tokio::test]
 async fn new_database_is_encrypted_on_disk() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("hermes.db");
+    let path = dir.path().join("bifrost.db");
     let pool = init_db(&url(&path), KEY).await.unwrap();
     sqlx::query("INSERT INTO users (id, email, password_hash, role, created_at, updated_at) VALUES ('u1', 'needle-e-mail', 'h', 'USER', 'x', 'x')")
         .execute(&pool)
@@ -40,11 +40,11 @@ async fn new_database_is_encrypted_on_disk() {
 #[tokio::test]
 async fn wrong_key_is_rejected_and_right_key_reopens() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("hermes.db");
+    let path = dir.path().join("bifrost.db");
     init_db(&url(&path), KEY).await.unwrap().close().await;
 
     let err = init_db(&url(&path), "a-completely-different-key-of-32+chars").await.unwrap_err();
-    assert!(err.to_string().contains("HERMES_DB_KEY"), "{err}");
+    assert!(err.to_string().contains("BIFROST_DB_KEY"), "{err}");
 
     let pool = init_db(&url(&path), KEY).await.unwrap();
     assert_eq!(count_users(&pool).await, 0);
@@ -86,7 +86,7 @@ async fn legacy_plaintext_database_is_encrypted_in_place() {
 #[tokio::test]
 async fn backup_is_encrypted_with_the_same_key() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("hermes.db");
+    let path = dir.path().join("bifrost.db");
     let pool = init_db(&url(&path), KEY).await.unwrap();
     sqlx::query("INSERT INTO users (id, email, password_hash, role, created_at, updated_at) VALUES ('u1', 'a', 'h', 'USER', 'x', 'x')")
         .execute(&pool)

@@ -3,9 +3,9 @@ import * as os from 'os';
 import * as path from 'path';
 
 /** Path where the authenticated storage state (localStorage) is saved by auth.setup.ts. */
-export const STORAGE_STATE = path.join(os.tmpdir(), 'hermes-e2e-auth.json');
+export const STORAGE_STATE = path.join(os.tmpdir(), 'bifrost-e2e-auth.json');
 
-export const E2E_ADMIN_EMAIL = 'admin@hermes.local';
+export const E2E_ADMIN_EMAIL = 'admin@bifrost.local';
 export const E2E_ADMIN_PASSWORD = 'e2e-test-pass';
 
 /**

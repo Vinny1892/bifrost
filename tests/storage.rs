@@ -7,7 +7,7 @@
 //! [`StorageBackend`] trait, ensuring the abstraction holds.
 
 use bytes::Bytes;
-use hermes::server::storage::{LocalStorage, StorageBackend, StorageError};
+use bifrost::server::storage::{LocalStorage, StorageBackend, StorageError};
 use tempfile::tempdir;
 
 // ── Happy-path ────────────────────────────────────────────────────────────────

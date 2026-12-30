@@ -3,7 +3,7 @@
 //! * Every signed-in user: change own password.
 //! * Admins: manage users (create, delete, reset password, quota) and the
 //!   runtime storage defaults. Other server settings are read-only here —
-//!   they come from `hermes.toml` / environment variables. Credentials are
+//!   they come from `bifrost.toml` / environment variables. Credentials are
 //!   never shown or stored in the database.
 //!
 //! The server enforces all of this; hiding sections is only UX.
@@ -847,7 +847,7 @@ fn ReadonlySection(
                 }
                 span {
                     "To change these values, edit "
-                    code { class: "text-[var(--accent)] text-[0.72rem]", "hermes.toml" }
+                    code { class: "text-[var(--accent)] text-[0.72rem]", "bifrost.toml" }
                     " or set the corresponding environment variable, then restart the server."
                 }
             }

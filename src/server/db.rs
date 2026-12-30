@@ -46,7 +46,7 @@ fn sql_quote(value: &str) -> String {
 pub fn validate_key(key: &str) -> Result<()> {
     if key.chars().count() < MIN_KEY_LEN {
         anyhow::bail!(
-            "HERMES_DB_KEY must have at least {MIN_KEY_LEN} characters (generate one with `openssl rand -hex 32`)"
+            "BIFROST_DB_KEY must have at least {MIN_KEY_LEN} characters (generate one with `openssl rand -hex 32`)"
         );
     }
     Ok(())
@@ -97,7 +97,7 @@ pub async fn init_db(url: &str, key: &str) -> Result<SqlitePool> {
     // With a wrong key SQLCipher fails on the first read: here while sqlx
     // applies the connection pragmas, or else on the probe query below.
     let wrong_key = |e: sqlx::Error| {
-        anyhow::anyhow!("cannot open the database with HERMES_DB_KEY (wrong key or corrupt file): {e}")
+        anyhow::anyhow!("cannot open the database with BIFROST_DB_KEY (wrong key or corrupt file): {e}")
     };
     let pool = SqlitePoolOptions::new()
         .max_connections(5)

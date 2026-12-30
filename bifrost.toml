@@ -1,4 +1,4 @@
-# Hermes configuration file.
+# Bifrost configuration file.
 #
 # All values shown here are the built-in defaults.
 # Environment variables always take precedence over this file.
@@ -8,7 +8,7 @@
 host     = "0.0.0.0"
 port     = 8080
 base_url = "http://localhost:8080"
-log      = "hermes=info"
+log      = "bifrost=info"
 # Largest accepted upload ("2GB", "100MB", "unlimited"). 100MB is Cloudflare
 # Free's request limit; raise it only when nothing in front caps the body.
 max_upload_size = "100MB"
@@ -16,13 +16,13 @@ max_upload_size = "100MB"
 # cookie_secure = true
 
 [database]
-url = "sqlite:hermes.db"
+url = "sqlite:bifrost.db"
 # The whole database is encrypted (SQLCipher). Set the key with the
-# HERMES_DB_KEY env var (required, >= 32 chars; `openssl rand -hex 32`).
+# BIFROST_DB_KEY env var (required, >= 32 chars; `openssl rand -hex 32`).
 # Don't put it in this file.
 
 [admin]
-email = "admin@hermes.local"
+email = "admin@bifrost.local"
 # password = ""   # unset → a random password is generated and logged once on first boot
 
 [storage]
@@ -46,7 +46,7 @@ path = "./storage/uploads"
 #
 # Cloudflare R2:
 # [storage.s3]
-# bucket   = "hermes"
+# bucket   = "bifrost"
 # region   = "auto"
 # endpoint = "https://<account_id>.r2.cloudflarestorage.com"
 #

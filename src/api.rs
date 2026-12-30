@@ -6,7 +6,7 @@
 //!
 //! # Authentication
 //!
-//! Login sets an HttpOnly `hermes_session` cookie; the browser sends it with
+//! Login sets an HttpOnly `bifrost_session` cookie; the browser sends it with
 //! every server-function call, upload and WebSocket. Functions that need a
 //! user call [`guard::current_user`] / [`guard::require_admin`]; the token is
 //! never readable from page scripts.
@@ -25,6 +25,7 @@ use crate::models::{
 pub const NOT_AUTHENTICATED: &str = "not authenticated";
 
 /// Message returned when a signed-in non-admin calls an admin function.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const ADMIN_ONLY: &str = "admin only";
 
 #[cfg(feature = "server")]

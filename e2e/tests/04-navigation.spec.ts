@@ -44,7 +44,7 @@ test.describe('Navigation and UI', () => {
     expect(newTheme).not.toBe(initialTheme);
 
     const stored = await page.evaluate(() =>
-      localStorage.getItem('hermes-theme'),
+      localStorage.getItem('bifrost-theme'),
     );
     expect(stored).toBe(newTheme);
 

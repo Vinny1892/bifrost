@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  IMAGE: ghcr.io/vinny1892/hermes
+  IMAGE: ghcr.io/vinny1892/bifrost
   # Must match the `dioxus` version in Cargo.lock and ARG DIOXUS_CLI_VERSION in
   # the Dockerfile (the `versions` job enforces it).
   DIOXUS_CLI_VERSION: 0.7.10
@@ -69,7 +69,7 @@ jobs:
         run: cargo clippy --features server -- -D warnings
 
   build:
-    name: Build Hermes binary
+    name: Build Bifrost binary
     runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
@@ -98,8 +98,8 @@ jobs:
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v7
         with:
-          name: hermes-bundle
-          path: target/dx/hermes/release/web/
+          name: bifrost-bundle
+          path: target/dx/bifrost/release/web/
           retention-days: 1
 
   e2e:
@@ -109,14 +109,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download hermes bundle
+      - name: Download bifrost bundle
         uses: actions/download-artifact@v8
         with:
-          name: hermes-bundle
-          path: target/dx/hermes/release/web
+          name: bifrost-bundle
+          path: target/dx/bifrost/release/web
 
       - name: Make binary executable
-        run: chmod +x target/dx/hermes/release/web/server
+        run: chmod +x target/dx/bifrost/release/web/server
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -177,23 +177,23 @@ jobs:
           build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
           push: false
           load: true
-          tags: hermes:ci
-          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
-          cache-to: type=gha,scope=hermes-${{ matrix.arch }},mode=max
+          tags: bifrost:ci
+          cache-from: type=gha,scope=bifrost-${{ matrix.arch }}
+          cache-to: type=gha,scope=bifrost-${{ matrix.arch }},mode=max
 
       - name: Smoke test (/healthz and /login == 200 under 500m/256Mi, UID 999)
         run: |
           set -eu
-          user=$(docker image inspect hermes:ci --format '{{.Config.User}}')
+          user=$(docker image inspect bifrost:ci --format '{{.Config.User}}')
           echo "image user: $user"
           case "$user" in ''|0|root|0:*|root:*) echo "image runs as root" >&2; exit 1;; esac
-          test "$(docker run --rm --entrypoint id hermes:ci -u)" = 999
-          docker volume create hermes_ci_data
-          docker run -d --name hermes-ci --cpus 0.5 --memory 256m -p 8080:8080 \
-            -v hermes_ci_data:/var/lib/hermes \
+          test "$(docker run --rm --entrypoint id bifrost:ci -u)" = 999
+          docker volume create bifrost_ci_data
+          docker run -d --name bifrost-ci --cpus 0.5 --memory 256m -p 8080:8080 \
+            -v bifrost_ci_data:/var/lib/bifrost \
             -e BASE_URL=http://localhost:8080 \
-            -e HERMES_DB_KEY=ci-only-database-key-0123456789abcdef \
-            hermes:ci
+            -e BIFROST_DB_KEY=ci-only-database-key-0123456789abcdef \
+            bifrost:ci
           ok=
           for i in $(seq 1 60); do
             if curl -fsS http://localhost:8080/healthz; then
@@ -205,18 +205,18 @@ jobs:
             echo "healthz never returned 200"
             docker ps -a
             # The first boot logs a generated admin password: never print it.
-            docker logs hermes-ci 2>&1 | grep -v -i password || true
+            docker logs bifrost-ci 2>&1 | grep -v -i password || true
             exit 1
           fi
           code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/login)
           echo "GET /login -> $code"
           test "$code" = 200
-          docker stats --no-stream --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}' hermes-ci
-          test "$(docker inspect hermes-ci --format '{{.State.Running}}')" = true
+          docker stats --no-stream --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}' bifrost-ci
+          test "$(docker inspect bifrost-ci --format '{{.State.Running}}')" = true
 
       - name: Image size
         run: |
-          size=$(docker image inspect hermes:ci --format '{{.Size}}')
+          size=$(docker image inspect bifrost:ci --format '{{.Size}}')
           mib=$(awk -v s="$size" 'BEGIN { printf "%.1f", s / 1048576 }')
           echo "linux/${{ matrix.arch }}: ${mib} MiB (uncompressed)"
           echo "| linux/${{ matrix.arch }} | ${mib} MiB (uncompressed) |" >> "$GITHUB_STEP_SUMMARY"
@@ -231,18 +231,18 @@ jobs:
           build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
           push: false
           load: true
-          tags: hermes-standalone:ci
-          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
+          tags: bifrost-standalone:ci
+          cache-from: type=gha,scope=bifrost-${{ matrix.arch }}
 
       - name: Check standalone nginx config renders
         if: matrix.arch == 'amd64'
         run: |
-          docker run --rm --entrypoint sh -e APP_DOMAIN= hermes-standalone:ci -c \
+          docker run --rm --entrypoint sh -e APP_DOMAIN= bifrost-standalone:ci -c \
             '/usr/local/bin/docker-entrypoint.sh true && cat /etc/nginx/nginx.conf | grep -E "client_max_body_size|limit_req "'
 
       - name: Container logs
         if: always()
-        run: docker logs hermes-ci 2>&1 | grep -v -i password || true
+        run: docker logs bifrost-ci 2>&1 | grep -v -i password || true
 
   # ── Publish (tags v* → exact tag, master → :edge) ───────────────────────────
   # Rebuilds the `runtime` target from the warm per-arch GHA cache and pushes
@@ -290,7 +290,7 @@ jobs:
           build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
+          cache-from: type=gha,scope=bifrost-${{ matrix.arch }}
 
       - name: Export digest
         run: |

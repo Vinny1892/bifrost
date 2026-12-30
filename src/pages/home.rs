@@ -107,7 +107,7 @@ pub fn Home() -> Element {
                             easter_egg.set(true);
                         }
                     },
-                    "HERMES"
+                    "BIFROST"
                     if egg_on {
                         span { class: "easter-egg-suffix", "{egg_text}" }
                     }

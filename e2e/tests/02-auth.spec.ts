@@ -9,8 +9,8 @@ test.describe('Authentication', () => {
     await page.goto('/login');
     await page.context().clearCookies();
     await page.evaluate(() => {
-      localStorage.removeItem('hermes-auth');
-      localStorage.removeItem('hermes-role');
+      localStorage.removeItem('bifrost-auth');
+      localStorage.removeItem('bifrost-role');
     });
 
     await page.goto('/');
@@ -21,8 +21,8 @@ test.describe('Authentication', () => {
     await page.goto('/login');
     await page.context().clearCookies();
     await page.evaluate(() => {
-      localStorage.removeItem('hermes-auth');
-      localStorage.removeItem('hermes-role');
+      localStorage.removeItem('bifrost-auth');
+      localStorage.removeItem('bifrost-role');
     });
 
     await page.goto('/settings');
@@ -95,17 +95,17 @@ test.describe('Authentication', () => {
 
     await logout(page);
 
-    const hint = await page.evaluate(() => localStorage.getItem('hermes-auth'));
-    const role = await page.evaluate(() => localStorage.getItem('hermes-role'));
+    const hint = await page.evaluate(() => localStorage.getItem('bifrost-auth'));
+    const role = await page.evaluate(() => localStorage.getItem('bifrost-role'));
     expect(hint).toBeNull();
     expect(role).toBeNull();
     const cookies = await page.context().cookies();
-    expect(cookies.find((c) => c.name === 'hermes_session')).toBeUndefined();
+    expect(cookies.find((c) => c.name === 'bifrost_session')).toBeUndefined();
   });
 
   test('session lives in an HttpOnly cookie, never in localStorage', async ({ page }) => {
     await loginViaUi(page);
-    const cookie = (await page.context().cookies()).find((c) => c.name === 'hermes_session');
+    const cookie = (await page.context().cookies()).find((c) => c.name === 'bifrost_session');
     expect(cookie?.httpOnly).toBe(true);
     expect(cookie?.sameSite).toBe('Lax');
     const stored = await page.evaluate(() => JSON.stringify(localStorage));
