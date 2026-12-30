@@ -9,13 +9,17 @@ host     = "0.0.0.0"
 port     = 8080
 base_url = "http://localhost:8080"
 log      = "hermes=info"
+# Largest accepted upload ("2GB", "100MB", "unlimited").
+max_upload_size = "2GB"
+# Secure flag on the session cookie. Defaults to true when base_url is https.
+# cookie_secure = true
 
 [database]
 url = "sqlite:hermes.db"
 
 [admin]
 email = "admin@hermes.local"
-# password = ""   # leave empty → a random password is generated on first boot
+# password = ""   # unset → a random password is generated and logged once on first boot
 
 [storage]
 # Default quota for new users.
@@ -31,12 +35,26 @@ default_local_ratio = 100
 [storage.local]
 path = "./storage/uploads"
 
-# ── S3-compatible backend ────────────────────────────────────────────────────
-# Uncomment and fill in to enable the S3 backend.
+# ── S3-compatible backend (AWS S3, Cloudflare R2, MinIO) ─────────────────────
+# Uncomment to enable. Prefer env vars (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)
+# for the credentials so they never sit in a file. Credentials are never stored
+# in the database or shown in the UI.
 #
+# Cloudflare R2:
 # [storage.s3]
-# bucket             = "my-bucket"
-# region             = "us-east-1"
-# endpoint           = "https://s3.amazonaws.com"  # omit for AWS default
-# access_key_id      = ""
-# secret_access_key  = ""
+# bucket   = "hermes"
+# region   = "auto"
+# endpoint = "https://<account_id>.r2.cloudflarestorage.com"
+#
+# To store only on R2, also set default_local_ratio = 0 above.
+
+# ── P2P relay (TURN) ─────────────────────────────────────────────────────────
+# Cloudflare Realtime TURN (credentials generated per session) — prefer the
+# CF_TURN_KEY_ID / CF_TURN_API_TOKEN env vars. Or a static coturn server.
+#
+# [turn]
+# cloudflare_key_id    = ""
+# cloudflare_api_token = ""
+# urls       = ["turn:turn.example.com:3478"]
+# username   = ""
+# credential = ""

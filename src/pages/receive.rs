@@ -3,6 +3,10 @@
 //! Connects to the signaling WebSocket as Peer B and waits for the sender.
 //! All WebRTC logic (answer creation, ICE handling, DataChannel receive) runs
 //! in `assets/webrtc.js`; this Rust component boots the JS via `eval`.
+//!
+//! The receiver must be signed in (the page sits behind `AuthGuard`, and the
+//! signaling WebSocket and `/api/ice-config` check the session). Large files are streamed to disk via a "Save file"
+//! button that webrtc.js injects into `#p2p-download`.
 
 use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -25,7 +29,12 @@ pub fn Receive(session_id: String) -> Element {
                         while (typeof window.startP2pReceiver !== 'function') {{
                             await new Promise(r => setTimeout(r, 50));
                         }}
-                        window.startP2pReceiver({id:?});
+                        try {{
+                            await window.startP2pReceiver({id:?});
+                        }} catch (e) {{
+                            const el = document.getElementById("p2p-status");
+                            if (el) el.textContent = "Error: " + ((e && e.message) || String(e));
+                        }}
                     }})();
                 "#));
             });
@@ -61,7 +70,7 @@ pub fn Receive(session_id: String) -> Element {
 
                 span { class: "text-[0.85rem] uppercase tracking-[0.1em] text-[var(--text-muted)]", "waiting for connection" }
 
-                div { id: "p2p-status" }
+                div { id: "p2p-status", role: "status", aria_live: "polite" }
                 div { id: "p2p-progress" }
                 div { id: "p2p-download" }
             }

@@ -173,3 +173,80 @@ async fn each_login_creates_independent_session_token() {
     assert!(auth::validate_session(&pool, &r1.token).await.is_ok());
     assert!(auth::validate_session(&pool, &r2.token).await.is_ok());
 }
+
+// ── Hardening ─────────────────────────────────────────────────────────────────
+
+use hermes::models::Role;
+
+#[tokio::test]
+async fn login_locks_out_after_repeated_failures() {
+    let pool = test_pool().await;
+    auth::create_user(&pool, "lock@example.com", "right-password-1", Role::User).await.unwrap();
+
+    for _ in 0..5 {
+        assert!(auth::login(&pool, "lock@example.com", "wrong").await.is_err());
+    }
+    // Even the right password is refused while locked out.
+    let err = auth::login(&pool, "LOCK@example.com", "right-password-1").await.unwrap_err();
+    assert_eq!(err.to_string(), "too many attempts");
+}
+
+#[tokio::test]
+async fn change_password_requires_current_and_revokes_other_sessions() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "pw@example.com", "first-password-1", Role::User).await.unwrap();
+    let a = auth::login(&pool, "pw@example.com", "first-password-1").await.unwrap();
+    let b = auth::login(&pool, "pw@example.com", "first-password-1").await.unwrap();
+
+    assert!(auth::change_password(&pool, &user.id, "wrong", "second-password-2", &a.token).await.is_err());
+    assert!(auth::change_password(&pool, &user.id, "first-password-1", "short", &a.token).await.is_err());
+
+    auth::change_password(&pool, &user.id, "first-password-1", "second-password-2", &a.token).await.unwrap();
+    assert!(auth::validate_session(&pool, &a.token).await.is_ok(), "current session stays");
+    assert!(auth::validate_session(&pool, &b.token).await.is_err(), "other sessions revoked");
+    assert!(auth::login(&pool, "pw@example.com", "second-password-2").await.is_ok());
+}
+
+#[tokio::test]
+async fn logout_revokes_session() {
+    let pool = test_pool().await;
+    auth::create_user(&pool, "out@example.com", "some-password-1", Role::User).await.unwrap();
+    let s = auth::login(&pool, "out@example.com", "some-password-1").await.unwrap();
+    auth::logout(&pool, &s.token).await.unwrap();
+    assert!(auth::validate_session(&pool, &s.token).await.is_err());
+}
+
+#[tokio::test]
+async fn cannot_delete_self_or_last_admin() {
+    let pool = test_pool().await;
+    let admin = auth::create_user(&pool, "root@example.com", "admin-password-1", Role::Admin).await.unwrap();
+    let other = auth::create_user(&pool, "two@example.com", "admin-password-2", Role::Admin).await.unwrap();
+
+    assert!(auth::delete_user(&pool, &admin.id, &admin.id).await.is_err());
+    auth::delete_user(&pool, &admin.id, &other.id).await.unwrap();
+    // `admin` is now the last admin; a (hypothetical) other actor can't remove it.
+    assert!(auth::delete_user(&pool, "someone-else", &admin.id).await.is_err());
+}
+
+#[tokio::test]
+async fn duplicate_email_is_rejected_case_insensitively() {
+    let pool = test_pool().await;
+    auth::create_user(&pool, "dup@example.com", "dup-password-1", Role::User).await.unwrap();
+    assert!(auth::create_user(&pool, "DUP@example.com", "dup-password-2", Role::User).await.is_err());
+}
+
+#[test]
+fn session_token_is_read_from_cookie_or_bearer() {
+    use axum::http::{header, HeaderMap, HeaderValue};
+    let mut h = HeaderMap::new();
+    h.insert(header::COOKIE, HeaderValue::from_static("theme=dark; hermes_session=abc123; x=1"));
+    assert_eq!(auth::token_from_headers(&h).as_deref(), Some("abc123"));
+
+    let mut h = HeaderMap::new();
+    h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+    assert_eq!(auth::token_from_headers(&h).as_deref(), Some("tok"));
+
+    assert!(auth::token_from_headers(&HeaderMap::new()).is_none());
+    let cookie = auth::session_cookie("t", true);
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Secure"));
+}

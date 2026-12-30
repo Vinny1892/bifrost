@@ -56,3 +56,16 @@ pub struct UserInfo {
     pub email: String,
     pub role: Role,
 }
+
+/// A user row as shown in the admin user list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub id: String,
+    pub email: String,
+    pub role: Role,
+    pub created_at: String,
+    /// Bytes stored in files that have not expired yet.
+    pub used_bytes: i64,
+    /// Per-user quota override: `None` = global default, `Some(0)` = unlimited.
+    pub quota_bytes: Option<i64>,
+}

@@ -5,10 +5,12 @@
 //! Starts an Axum HTTP server on `0.0.0.0:8080` (or configured address).
 //! The router exposes:
 //!
-//! * `POST /api/upload`               — multipart file upload
+//! * `POST /api/upload`               — multipart file upload (signed in)
 //! * `GET  /f/:file_id`               — streaming file download
-//! * `GET  /share/:token`             — share-link redirect
+//! * `GET  /share/:token`             — 10-minute share-link download
+//! * `GET  /api/ice-config?session=`  — STUN/TURN servers for a P2P session
 //! * `GET  /ws/signal/:session_id`    — WebRTC signaling WebSocket
+//! * `GET  /healthz`                  — liveness/readiness probe
 //!
 //! Dioxus server functions (`get_file_info`, `generate_share_link`,
 //! `create_p2p_session`) are available via the fullstack runtime on the
@@ -58,12 +60,13 @@ async fn run_server() {
         cleanup,
         config::HermesConfig,
         db::{init_db, set_global_pool},
-        download::{download_handler, share_link_handler},
-        signaling::{signaling_ws_handler, SignalingRegistry},
+        download::{download_handler, health_handler, share_link_handler},
+        ice::{ice_config_handler, IceState},
+        signaling::{signaling_ws_handler, SignalingRegistry, SignalingState},
         storage::{LocalStorage, S3Storage, StorageRouter},
         upload::{upload_handler, AppState},
     };
-    use tower_http::cors::CorsLayer;
+    use server::config::QuotaBytes;
 
     // Load .env file if present. Must run BEFORE HermesConfig::load() so
     // env vars from .env are visible. dotenvy never overwrites existing
@@ -118,27 +121,56 @@ async fn run_server() {
 
     let router = Arc::new(StorageRouter::new(cfg.storage.clone(), local, s3));
 
+    let max_upload_bytes = match cfg.server.max_upload_size {
+        QuotaBytes::Unlimited => None,
+        QuotaBytes::Bytes(b) => Some(b),
+    };
+
     let state = AppState {
         db: pool.clone(),
         storage: router.clone(),
+        max_upload_bytes,
     };
 
-    let registry = SignalingRegistry::default();
+    let signaling = SignalingState {
+        registry: SignalingRegistry::default(),
+        db: pool.clone(),
+    };
+
+    let ice = IceState {
+        db: pool.clone(),
+        turn: cfg.turn.clone(),
+        http: reqwest::Client::new(),
+    };
+
+    if cfg.server.cookie_secure() {
+        tracing::info!("session cookie: Secure");
+    } else {
+        tracing::warn!("session cookie is NOT Secure (base_url is not https); set COOKIE_SECURE=true behind a TLS proxy");
+    }
+    server::config::set_global(cfg.clone());
 
     tokio::spawn(cleanup::run(pool, router));
 
-    // Custom API routes (state fully resolved → Router<()>)
+    // Multipart framing adds a little on top of the file itself.
+    let body_limit = match max_upload_bytes {
+        Some(max) => DefaultBodyLimit::max(usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1024 * 1024)),
+        None => DefaultBodyLimit::disable(),
+    };
+
+    // Custom API routes (state fully resolved → Router<()>). No CORS layer:
+    // the UI is same-origin, and other sites must not call these.
     let api_router: Router = Router::new()
-        .route("/api/upload", routing::post(upload_handler))
+        .route("/api/upload", routing::post(upload_handler).layer(body_limit))
         .route("/f/{file_id}", routing::get(download_handler))
         .route("/share/{token}", routing::get(share_link_handler))
+        .route("/healthz", routing::get(health_handler))
         .with_state(state.clone())
+        .route("/api/ice-config", routing::get(ice_config_handler).with_state(ice))
         .route(
             "/ws/signal/{session_id}",
-            routing::get(signaling_ws_handler).with_state(registry),
-        )
-        .layer(CorsLayer::permissive())
-        .layer(DefaultBodyLimit::disable());
+            routing::get(signaling_ws_handler).with_state(signaling),
+        );
 
     // Dioxus fullstack router: serves assets, server functions, and SSR fallback.
     // We merge the API router FIRST so those routes take priority.

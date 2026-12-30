@@ -12,12 +12,15 @@
 //! | [`sessions`] | P2P session CRUD |
 //! | [`signaling`] | WebRTC signaling relay over WebSocket |
 //! | [`cleanup`] | Background task that deletes expired files/sessions |
+//! | [`auth`] | Passwords, sessions, session cookie, user management |
+//! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 
 pub mod auth;
 pub mod cleanup;
 pub mod config;
 pub mod db;
 pub mod download;
+pub mod ice;
 pub mod sessions;
 pub mod signaling;
 pub mod storage;

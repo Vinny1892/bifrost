@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, request as playwrightRequest } from '@playwright/test';
 import { readFileSync } from 'fs';
 import * as path from 'path';
 import { uploadViaApi, waitForWasm } from '../fixtures/helpers';
@@ -50,6 +50,35 @@ test.describe('Server upload flow', () => {
 
     const body = await response.body();
     expect(body.byteLength).toBe(originalSize);
+  });
+
+  test('POST /api/upload without a session is rejected with 401', async ({ baseURL }) => {
+    const anon = await playwrightRequest.newContext({ baseURL });
+    const response = await anon.post('/api/upload', {
+      multipart: { file: { name: 'x.txt', mimeType: 'text/plain', buffer: Buffer.from('x') } },
+    });
+    expect(response.status()).toBe(401);
+    await anon.dispose();
+  });
+
+  test('file link requires a session (never works for anyone with the link)', async ({ request, baseURL }) => {
+    const fileId = await uploadViaApi(request, 'private.txt', Buffer.from('private bytes'));
+
+    const anon = await playwrightRequest.newContext({ baseURL });
+    expect((await anon.get(`/f/${fileId}`)).status()).toBe(401);
+    await anon.dispose();
+
+    const authed = await request.get(`/f/${fileId}`);
+    expect(authed.status()).toBe(200);
+    expect(authed.headers()['x-content-type-options']).toBe('nosniff');
+  });
+
+  test('opening a file link logged out goes to login and back', async ({ browser }) => {
+    const ctx = await browser.newContext(); // no session
+    const page = await ctx.newPage();
+    await page.goto('/d/00000000-0000-0000-0000-000000000000');
+    await page.waitForURL(/\/login\?next=\/d\//, { timeout: 15_000 });
+    await ctx.close();
   });
 
   test('download page for unknown file_id shows error state', async ({ page }) => {

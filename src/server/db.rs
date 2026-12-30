@@ -6,7 +6,12 @@
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
+use std::str::FromStr;
+
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    SqlitePool,
+};
 
 /// Global connection pool set once at server startup.
 static POOL: OnceLock<SqlitePool> = OnceLock::new();
@@ -39,9 +44,23 @@ pub async fn init_db() -> Result<SqlitePool> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| format!("sqlite:{}/hermes.db", env!("CARGO_MANIFEST_DIR")));
 
+    // Create the file on first boot (sqlx does not by default), use WAL so
+    // readers don't block the writer, and enforce foreign keys.
+    let options = SqliteConnectOptions::from_str(&url)?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+
+    if let Some(parent) = options.get_filename().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect(&url)
+        .connect_with(options)
         .await?;
 
     sqlx::migrate!("./migrations").run(&pool).await?;
@@ -54,7 +73,9 @@ pub async fn init_db() -> Result<SqlitePool> {
 /// Used by unit tests (via `#[tokio::test]`) and integration tests in `tests/`.
 #[allow(dead_code)]
 pub async fn test_pool() -> SqlitePool {
+    // A single connection: every new in-memory connection is a fresh empty DB.
     let pool = SqlitePoolOptions::new()
+        .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .expect("failed to open in-memory SQLite");

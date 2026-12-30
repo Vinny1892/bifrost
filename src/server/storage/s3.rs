@@ -2,16 +2,21 @@
 //!
 //! Any S3-compatible service (AWS S3, MinIO, Cloudflare R2, …) is supported
 //! by setting the optional `endpoint` field in [`S3StorageConfig`].
+//!
+//! Cloudflare R2: `endpoint = "https://<account_id>.r2.cloudflarestorage.com"`,
+//! `region = "auto"`. Uploads use multipart with equal 8 MiB parts, which is
+//! what R2 requires (every part but the last must have the same size).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use object_store::{aws::AmazonS3Builder, path::Path as OsPath, ObjectStore};
+use futures_util::{StreamExt, TryStreamExt};
+use object_store::{aws::AmazonS3Builder, path::Path as OsPath, ObjectStore, WriteMultipart};
 
 use crate::server::config::S3StorageConfig;
 
-use super::{StorageBackend, StorageError};
+use super::{ByteStream, StorageBackend, StorageError};
 
 /// Storage backend that reads and writes objects to an S3-compatible bucket.
 pub struct S3Storage {
@@ -33,7 +38,11 @@ impl S3Storage {
             .with_secret_access_key(&cfg.secret_access_key);
 
         if let Some(endpoint) = &cfg.endpoint {
-            builder = builder.with_endpoint(endpoint);
+            // Path-style requests (https://endpoint/bucket/key) work on R2,
+            // MinIO and AWS alike.
+            builder = builder
+                .with_endpoint(endpoint)
+                .with_virtual_hosted_style_request(false);
         }
 
         let store = builder
@@ -67,6 +76,75 @@ impl StorageBackend for S3Storage {
             Err(object_store::Error::NotFound { .. }) => {
                 Err(StorageError::NotFound(key.to_owned()))
             }
+            Err(e) => Err(StorageError::Other(e.to_string())),
+        }
+    }
+
+    async fn put_stream(
+        &self,
+        key: &str,
+        mut stream: ByteStream<'_>,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, StorageError> {
+        const PART_SIZE: usize = 8 * 1024 * 1024;
+        const MAX_IN_FLIGHT: usize = 4;
+
+        let path = OsPath::from(key);
+        let upload = self
+            .store
+            .put_multipart(&path)
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        let mut writer = WriteMultipart::new_with_chunk_size(upload, PART_SIZE);
+
+        let result: Result<u64, StorageError> = async {
+            let mut written: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                written += chunk.len() as u64;
+                if let Some(max) = max_bytes {
+                    if written > max {
+                        return Err(StorageError::TooLarge(max));
+                    }
+                }
+                writer
+                    .wait_for_capacity(MAX_IN_FLIGHT)
+                    .await
+                    .map_err(|e| StorageError::Other(e.to_string()))?;
+                writer.put(chunk);
+            }
+            Ok(written)
+        }
+        .await;
+
+        match result {
+            Ok(n) => {
+                writer
+                    .finish()
+                    .await
+                    .map_err(|e| StorageError::Other(e.to_string()))?;
+                Ok(n)
+            }
+            Err(e) => {
+                if let Err(abort_err) = writer.abort().await {
+                    tracing::warn!("failed to abort multipart upload of {key}: {abort_err}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<(ByteStream<'static>, u64), StorageError> {
+        let path = OsPath::from(key);
+        match self.store.get(&path).await {
+            Ok(result) => {
+                let size = result.meta.size as u64;
+                let stream = result
+                    .into_stream()
+                    .map_err(|e| std::io::Error::other(e.to_string()));
+                Ok((Box::pin(stream), size))
+            }
+            Err(object_store::Error::NotFound { .. }) => Err(StorageError::NotFound(key.to_owned())),
             Err(e) => Err(StorageError::Other(e.to_string())),
         }
     }

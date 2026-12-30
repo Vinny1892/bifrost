@@ -2,7 +2,8 @@
 set -eu
 
 render_tls_config() {
-    envsubst '${APP_PORT} ${NGINX_SERVER_NAME} ${NGINX_CLIENT_MAX_BODY_SIZE} ${CERTBOT_CERT_NAME}' \
+    # NGINX_TEMPLATE_VARS is exported by docker-entrypoint.sh.
+    envsubst "$NGINX_TEMPLATE_VARS" \
         < /etc/nginx/templates/nginx.tls.conf.template \
         > /etc/nginx/nginx.conf
 }
