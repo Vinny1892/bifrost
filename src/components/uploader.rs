@@ -23,7 +23,7 @@ pub struct FileUploaderProps {
 /// `{auth: true}` (session gone) and finally `"done"`.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const UPLOAD_JS: &str = r#"
-window.hermesUpload = window.hermesUpload || function (files, send) {
+window.bifrostUpload = window.bifrostUpload || function (files, send) {
   const one = (file) => new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     const fd = new FormData();
@@ -62,7 +62,7 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
     let mut is_dragging = use_signal(|| false);
 
     // One listener for both drag-and-drop and the file input; every upload
-    // goes through `window.hermesUpload`.
+    // goes through `window.bifrostUpload`.
     use_effect(move || {
         let _on_uploaded = props.on_uploaded;
         spawn(async move {
@@ -77,7 +77,7 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
                     const start = (files) => {{
                         if (!files || files.length === 0) return;
                         send("started");
-                        window.hermesUpload(Array.from(files), send).then(() => {{ if (input) input.value = ""; }});
+                        window.bifrostUpload(Array.from(files), send).then(() => {{ if (input) input.value = ""; }});
                     }};
                     el.addEventListener("dragover", e => {{ e.preventDefault(); e.stopPropagation(); send("dragging"); }});
                     el.addEventListener("dragleave", e => {{ e.preventDefault(); e.stopPropagation(); send("left"); }});

@@ -1,4 +1,4 @@
 (function () {
-  if (localStorage.getItem('hermes-theme') === 'light')
+  if (localStorage.getItem('bifrost-theme') === 'light')
     document.documentElement.setAttribute('data-theme', 'light');
 })();

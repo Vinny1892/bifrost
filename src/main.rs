@@ -39,10 +39,10 @@ fn main() {
         let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(String::as_str) {
-            // `hermes backup <dest>`: encrypted, consistent copy of the live DB.
+            // `bifrost backup <dest>`: encrypted, consistent copy of the live DB.
             Some("backup") => {
                 let Some(dest) = args.get(2) else {
-                    eprintln!("usage: hermes backup <destination.db>");
+                    eprintln!("usage: bifrost backup <destination.db>");
                     std::process::exit(2);
                 };
                 if let Err(e) = runtime.block_on(run_backup(dest)) {
@@ -65,15 +65,15 @@ fn main() {
 #[cfg(feature = "server")]
 async fn run_backup(dest: &str) -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
-    let cfg = server::config::HermesConfig::load();
+    let cfg = server::config::BifrostConfig::load();
     let key = cfg
         .database
         .key
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("HERMES_DB_KEY is not set"))?;
+        .ok_or_else(|| anyhow::anyhow!("BIFROST_DB_KEY is not set"))?;
     let pool = server::db::init_db(&cfg.database.url, key).await?;
     server::db::backup_to(&pool, std::path::Path::new(dest), key).await?;
-    println!("encrypted backup written to {dest} (same HERMES_DB_KEY)");
+    println!("encrypted backup written to {dest} (same BIFROST_DB_KEY)");
     Ok(())
 }
 
@@ -88,7 +88,7 @@ async fn run_server() {
     use server::{
         auth::seed_admin_if_empty,
         cleanup,
-        config::HermesConfig,
+        config::BifrostConfig,
         db::{init_db, set_global_pool},
         download::{download_handler, health_handler, share_link_handler},
         ice::{ice_config_handler, IceState},
@@ -98,18 +98,18 @@ async fn run_server() {
     };
     use server::config::QuotaBytes;
 
-    // Load .env file if present. Must run BEFORE HermesConfig::load() so
+    // Load .env file if present. Must run BEFORE BifrostConfig::load() so
     // env vars from .env are visible. dotenvy never overwrites existing
     // env vars, so `dx serve`'s PORT/IP take precedence automatically.
     let _ = dotenvy::dotenv();
 
-    let cfg = HermesConfig::load();
+    let cfg = BifrostConfig::load();
 
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive(cfg.server.log.parse().unwrap_or_else(|_| {
-                    "hermes=info".parse().unwrap()
+                    "bifrost=info".parse().unwrap()
                 })),
         )
         .init();
@@ -117,7 +117,7 @@ async fn run_server() {
     // The whole database is encrypted (SQLCipher); refuse to run without a key.
     let Some(db_key) = cfg.database.key.clone() else {
         tracing::error!(
-            "HERMES_DB_KEY is not set. The database is encrypted and needs a key of at least {} characters \
+            "BIFROST_DB_KEY is not set. The database is encrypted and needs a key of at least {} characters \
              (generate one with `openssl rand -hex 32`). Keep it safe: without it the data cannot be read.",
             server::db::MIN_KEY_LEN
         );
@@ -159,7 +159,7 @@ async fn run_server() {
     };
 
     if local.is_none() && s3.is_none() {
-        panic!("no storage backend configured — add [storage.local] or [storage.s3] to hermes.toml");
+        panic!("no storage backend configured — add [storage.local] or [storage.s3] to bifrost.toml");
     }
 
     let router = Arc::new(StorageRouter::new(cfg.storage.clone(), local, s3));
@@ -247,7 +247,7 @@ async fn run_server() {
 
     // `fullstack_address_or_localhost` reads IP/PORT set by `dx serve`.
     // In production (no dx), it falls back to IP/PORT env vars or 127.0.0.1:8080.
-    // We map HOST → IP so users can set HOST in hermes.toml for production.
+    // We map HOST → IP so users can set HOST in bifrost.toml for production.
     if std::env::var("IP").is_err() {
         std::env::set_var("IP", &cfg.server.host);
     }
@@ -256,7 +256,7 @@ async fn run_server() {
     }
 
     let address = dioxus::cli_config::fullstack_address_or_localhost();
-    tracing::info!("hermes listening on http://{address}");
+    tracing::info!("bifrost listening on http://{address}");
 
     let listener = tokio::net::TcpListener::bind(address)
         .await

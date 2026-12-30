@@ -739,8 +739,8 @@
   .\[program\:certbot-renew\] {
     program: certbot-renew;
   }
-  .\[program\:hermes\] {
-    program: hermes;
+  .\[program\:bifrost\] {
+    program: bifrost;
   }
   .\[program\:nginx\] {
     program: nginx;

@@ -11,8 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use hermes::models::Role;
-use hermes::server::{
+use bifrost::models::Role;
+use bifrost::server::{
     auth,
     db::test_pool,
     sessions::create_session,

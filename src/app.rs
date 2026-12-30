@@ -11,7 +11,7 @@ use dioxus::document::eval;
 use crate::pages::{Download, Home, Login, Receive, Settings};
 
 const THEME_INIT: &str = "(function(){\
-    if(localStorage.getItem('hermes-theme')==='light')\
+    if(localStorage.getItem('bifrost-theme')==='light')\
         document.documentElement.setAttribute('data-theme','light');\
 })();";
 
@@ -39,7 +39,7 @@ pub enum Route {
 /// localStorage keys holding UI hints about the signed-in user. The session
 /// itself is an HttpOnly cookie the page cannot read.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub const AUTH_HINT_KEYS: &[&str] = &["hermes-auth", "hermes-role", "hermes-email", "hermes-token"];
+pub const AUTH_HINT_KEYS: &[&str] = &["bifrost-auth", "bifrost-role", "bifrost-email", "bifrost-token"];
 
 /// Forgets the UI hints and goes to the login page, remembering the current
 /// path so the user lands back on the link they opened.
@@ -79,7 +79,7 @@ pub fn safe_next_path(query: &str) -> Option<String> {
 fn has_auth_hint() -> bool {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item("hermes-auth").ok().flatten())
+        .and_then(|s| s.get_item("bifrost-auth").ok().flatten())
         .is_some()
 }
 
@@ -109,7 +109,7 @@ pub fn App() -> Element {
 /// Client-side gate for signed-in pages. This is only UX: every protected
 /// server endpoint checks the session cookie itself.
 ///
-/// * Sync: no `hermes-auth` hint in localStorage → straight to /login.
+/// * Sync: no `bifrost-auth` hint in localStorage → straight to /login.
 /// * Async: asks the server; an expired/revoked session also goes to /login.
 #[component]
 fn AuthGuard() -> Element {
@@ -148,7 +148,7 @@ fn Navbar() -> Element {
         {
             web_sys::window()
                 .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("hermes-theme").ok().flatten())
+                .and_then(|s| s.get_item("bifrost-theme").ok().flatten())
                 .map(|v| v == "light")
                 .unwrap_or(false)
         }
@@ -161,7 +161,7 @@ fn Navbar() -> Element {
         {
             web_sys::window()
                 .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("hermes-role").ok().flatten())
+                .and_then(|s| s.get_item("bifrost-role").ok().flatten())
                 .map(|r| r == "ADMIN")
                 .unwrap_or(false)
         }
@@ -202,7 +202,7 @@ fn Navbar() -> Element {
             } else {
                 ("document.documentElement.removeAttribute('data-theme')", "dark")
             };
-            let js = format!("{set_theme}; localStorage.setItem('hermes-theme','{store_val}');");
+            let js = format!("{set_theme}; localStorage.setItem('bifrost-theme','{store_val}');");
             let _ = eval(&js);
         });
     };
@@ -210,8 +210,8 @@ fn Navbar() -> Element {
     rsx! {
         nav { class: "navbar",
             Link { to: Route::Home {}, class: "navbar-brand flex items-center no-underline",
-                img { src: asset!("/assets/logo-dark.png"),  alt: "Hermes", class: "h-[52px] w-auto block rounded-md [[data-theme=light]_&]:hidden" }
-                img { src: asset!("/assets/logo-light.png"), alt: "Hermes", class: "h-[52px] w-auto hidden rounded-md [[data-theme=light]_&]:block" }
+                img { src: asset!("/assets/logo-dark.png"),  alt: "Bifrost", class: "h-[52px] w-auto block rounded-md [[data-theme=light]_&]:hidden" }
+                img { src: asset!("/assets/logo-light.png"), alt: "Bifrost", class: "h-[52px] w-auto hidden rounded-md [[data-theme=light]_&]:block" }
             }
             div { class: "flex items-center gap-3",
                 div { class: "flex items-center gap-2 text-[0.75rem] text-[var(--text-muted)] tracking-[0.1em] uppercase",

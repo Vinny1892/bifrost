@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 
-const STATE_FILE = path.join(os.tmpdir(), 'hermes-e2e-state.json');
+const STATE_FILE = path.join(os.tmpdir(), 'bifrost-e2e-state.json');
 
 function findFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -42,12 +42,12 @@ function waitForServer(url: string, timeoutMs = 30_000): Promise<void> {
   });
 }
 
-/** globalSetup — starts the Hermes binary with a temporary DB */
+/** globalSetup — starts the Bifrost binary with a temporary DB */
 export default async function setup() {
   const port = await findFreePort();
 
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'hermes-e2e-'));
-  const dbPath = path.join(tmpDir, 'hermes.db');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'bifrost-e2e-'));
+  const dbPath = path.join(tmpDir, 'bifrost.db');
   const storageDir = path.join(tmpDir, 'uploads');
   mkdirSync(storageDir, { recursive: true });
 
@@ -57,19 +57,19 @@ export default async function setup() {
   const profile = useDebug ? 'debug' : 'release';
 
   if (!process.env.SKIP_BUILD) {
-    console.log(`\n[e2e] Building hermes (${profile})…`);
+    console.log(`\n[e2e] Building bifrost (${profile})…`);
     const buildArgs = useDebug
       ? 'dx build --platform web'
       : 'dx build --platform web --release';
     execSync(buildArgs, { cwd: repoRoot, stdio: 'inherit' });
   }
 
-  // dx build outputs the binary + public/ together under target/dx/hermes/{profile}/web/
-  const bundleDir = path.join(repoRoot, 'target', 'dx', 'hermes', profile, 'web');
+  // dx build outputs the binary + public/ together under target/dx/bifrost/{profile}/web/
+  const bundleDir = path.join(repoRoot, 'target', 'dx', 'bifrost', profile, 'web');
   // dx 0.7.5 names the server binary "server" instead of the crate name
   const serverBin = path.join(bundleDir, 'server');
-  const hermesBin = path.join(bundleDir, 'hermes');
-  const binaryPath = require('fs').existsSync(serverBin) ? serverBin : hermesBin;
+  const bifrostBin = path.join(bundleDir, 'bifrost');
+  const binaryPath = require('fs').existsSync(serverBin) ? serverBin : bifrostBin;
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const child: ChildProcess = spawn(binaryPath, [], {
@@ -82,10 +82,10 @@ export default async function setup() {
       DATABASE_URL: `sqlite://${dbPath}?mode=rwc`,
       STORAGE_DIR: storageDir,
       BASE_URL: baseUrl,
-      RUST_LOG: 'hermes=info',
-      ADMIN_EMAIL: 'admin@hermes.local',
+      RUST_LOG: 'bifrost=info',
+      ADMIN_EMAIL: 'admin@bifrost.local',
       ADMIN_PASSWORD: 'e2e-test-pass',
-      HERMES_DB_KEY: 'e2e-only-database-key-0123456789abcdef',
+      BIFROST_DB_KEY: 'e2e-only-database-key-0123456789abcdef',
     },
     detached: false,
     stdio: ['ignore', 'inherit', 'inherit'],

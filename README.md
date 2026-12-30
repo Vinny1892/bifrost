@@ -1,6 +1,6 @@
-# 🕊️ Hermes
+# 🕊️ Bifrost
 
-**Hermes** is a privacy-focused, high-performance file-sharing application built with **Rust**, **Dioxus 0.7**, and **Axum**. It prioritizes direct Peer-to-Peer (P2P) transfers via WebRTC while providing a robust server-side upload/download fallback.
+**Bifrost** is a privacy-focused, high-performance file-sharing application built with **Rust**, **Dioxus 0.7**, and **Axum**. It prioritizes direct Peer-to-Peer (P2P) transfers via WebRTC while providing a robust server-side upload/download fallback.
 
 ---
 
@@ -16,7 +16,7 @@ For detailed guides, please refer to the specialized documentation in the `docs/
 
 ## 🏗️ Architecture at a Glance
 
-Hermes operates on a hybrid model, balancing the immediacy of P2P with the persistence of server-side storage.
+Bifrost operates on a hybrid model, balancing the immediacy of P2P with the persistence of server-side storage.
 
 ```mermaid
 flowchart TD

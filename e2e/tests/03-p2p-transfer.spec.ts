@@ -5,7 +5,7 @@ import * as os from 'os';
 import { waitForWasm, waitForP2pStatus, STORAGE_STATE } from '../fixtures/helpers';
 
 // Generate a ~200 KB binary fixture once per run
-const FIXTURE_MEDIUM = path.join(os.tmpdir(), 'hermes-e2e-medium.bin');
+const FIXTURE_MEDIUM = path.join(os.tmpdir(), 'bifrost-e2e-medium.bin');
 const MEDIUM_SIZE = 200 * 1024;
 
 test.beforeAll(() => {

@@ -1,11 +1,11 @@
 ---
-title: "Hermes: Zero-to-Hero Onboarding"
-description: "Practical guide to set up, understand, and contribute to the Hermes file-sharing project."
+title: "Bifrost: Zero-to-Hero Onboarding"
+description: "Practical guide to set up, understand, and contribute to the Bifrost file-sharing project."
 ---
 
-# 🚀 Hermes Zero-to-Hero Guide
+# 🚀 Bifrost Zero-to-Hero Guide
 
-Welcome to **Hermes**, a high-performance, fullstack file-sharing application built with **Rust**, **Dioxus 0.7**, and **Axum**.
+Welcome to **Bifrost**, a high-performance, fullstack file-sharing application built with **Rust**, **Dioxus 0.7**, and **Axum**.
 
 ## 🛠️ Environment Setup
 
@@ -30,7 +30,7 @@ The app will be available at `http://localhost:8080`.
 ## 📂 Project Structure
 
 ```text
-hermes/
+bifrost/
 ├── assets/              # Static assets and JS helpers (WebRTC logic)
 ├── migrations/          # SQLite schema (SQLx)
 ├── src/
@@ -46,7 +46,7 @@ hermes/
 ## 🧩 Key Concepts
 
 ### 1. Server Functions (`src/api.rs`)
-Hermes uses Dioxus Server Functions to bridge the client and server. These functions look like normal async functions but run on the server when called from the client.
+Bifrost uses Dioxus Server Functions to bridge the client and server. These functions look like normal async functions but run on the server when called from the client.
 
 > **Code Citation**: `(src/api.rs:25)` - `get_file_info` retrieves metadata from SQLite.
 

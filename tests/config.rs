@@ -1,13 +1,13 @@
-use hermes::server::{
+use bifrost::server::{
     config::{
-        self, keys, AdminConfig, DatabaseConfig, HermesConfig, LocalStorageConfig,
+        self, keys, AdminConfig, DatabaseConfig, BifrostConfig, LocalStorageConfig,
         S3StorageConfig, ServerConfig, StorageAppConfig,
     },
     db::test_pool,
 };
 
-fn make_config() -> HermesConfig {
-    HermesConfig {
+fn make_config() -> BifrostConfig {
+    BifrostConfig {
         server: ServerConfig::default(),
         database: DatabaseConfig::default(),
         admin: AdminConfig::default(),
@@ -123,7 +123,7 @@ async fn sync_keeps_storage_defaults_edited_in_the_ui() {
     config::db_set(&pool, keys::STORAGE_DEFAULT_LOCAL_RATIO, "0").await.unwrap();
     config::db_set(&pool, keys::STORAGE_DEFAULT_QUOTA, "5GB").await.unwrap();
 
-    // A restart (hermes.toml values only) must not undo that.
+    // A restart (bifrost.toml values only) must not undo that.
     make_config().sync_to_db(&pool).await.unwrap();
     assert_eq!(config::db_get(&pool, keys::STORAGE_DEFAULT_LOCAL_RATIO).await.as_deref(), Some("0"));
     assert_eq!(config::db_get(&pool, keys::STORAGE_DEFAULT_QUOTA).await.as_deref(), Some("5GB"));

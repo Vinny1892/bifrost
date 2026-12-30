@@ -17,9 +17,9 @@ use axum::{
 use dioxus::server::{DioxusRouterExt, FullstackState, ServerFunction};
 use tower::ServiceExt;
 
-use hermes::api::{ADMIN_ONLY, NOT_AUTHENTICATED};
-use hermes::models::Role;
-use hermes::server::{auth, db};
+use bifrost::api::{ADMIN_ONLY, NOT_AUTHENTICATED};
+use bifrost::models::Role;
+use bifrost::server::{auth, db};
 
 const PASSWORD: &str = "correct-horse-battery";
 

@@ -10,8 +10,8 @@
 //! ```rust,no_run
 //! # #[tokio::main] async fn main() {
 //! # use std::sync::Arc;
-//! # use hermes::server::{cleanup, config::StorageAppConfig, db, storage::{LocalStorage, StorageRouter}};
-//! let pool = db::init_db("sqlite:hermes.db", "a-database-key-of-at-least-32-chars").await.unwrap();
+//! # use bifrost::server::{cleanup, config::StorageAppConfig, db, storage::{LocalStorage, StorageRouter}};
+//! let pool = db::init_db("sqlite:bifrost.db", "a-database-key-of-at-least-32-chars").await.unwrap();
 //! let local = Arc::new(LocalStorage::new("storage/uploads").await.unwrap());
 //! let router = Arc::new(StorageRouter::new(StorageAppConfig::default(), Some(local), None));
 //! tokio::spawn(cleanup::run(pool.clone(), router.clone()));

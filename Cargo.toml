@@ -1,15 +1,15 @@
 [package]
-name = "hermes"
+name = "bifrost"
 version = "0.1.0"
 authors = ["Vinicius Espindola"]
 edition = "2021"
 
 [lib]
-name = "hermes"
+name = "bifrost"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hermes"
+name = "bifrost"
 path = "src/main.rs"
 
 [dependencies]

@@ -24,7 +24,7 @@ pub struct AppConfigEntry {
 /// Where an integration's settings come from.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum IntegrationSource {
-    /// `hermes.toml` / environment variables: read-only in the UI.
+    /// `bifrost.toml` / environment variables: read-only in the UI.
     Environment,
     /// Saved by an admin in Settings → Integrations (encrypted database).
     Settings,

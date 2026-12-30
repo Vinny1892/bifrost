@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-**Hermes** is a P2P + server-cached file sharing application built with [Dioxus 0.7](https://dioxuslabs.com/learn/0.7) fullstack and Rust. Users can share files either by uploading to the server (7-day TTL, shareable links) or via direct WebRTC P2P transfer. Targets web (default), desktop, and mobile from a single codebase.
+**Bifrost** is a P2P + server-cached file sharing application built with [Dioxus 0.7](https://dioxuslabs.com/learn/0.7) fullstack and Rust. Users can share files either by uploading to the server (7-day TTL, shareable links) or via direct WebRTC P2P transfer. Targets web (default), desktop, and mobile from a single codebase.
 
 ## Commands
 
@@ -44,7 +44,7 @@ src/
   components/      — reusable UI: FileUploader, ProgressBar
   pages/           — route components: Home, Download, Receive
   server/          — server-only modules (cfg(not(target_arch = "wasm32")))
-    config.rs      — HermesConfig: loads hermes.toml + env-var overrides
+    config.rs      — BifrostConfig: loads bifrost.toml + env-var overrides
     db.rs          — SQLite pool init + global pool accessor
     storage/       — StorageBackend trait, LocalStorage, S3Storage, StorageRouter
     auth.rs        — Argon2, login lockout, session cookie, users, password change
@@ -95,7 +95,7 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 
 | Function | Description |
 |----------|-------------|
-| `login_user` / `logout_user` / `get_session_user` | Session via HttpOnly `hermes_session` cookie |
+| `login_user` / `logout_user` / `get_session_user` | Session via HttpOnly `bifrost_session` cookie |
 | `change_password(current, new)` | Signed in; revokes the user's other sessions |
 | `list_users` / `create_user` / `delete_user` / `reset_user_password` / `set_user_quota` | Admin |
 | `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable (persist across restarts unless set by env); integration keys excluded |
@@ -109,7 +109,7 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 Login sets an HttpOnly, `SameSite=Lax` cookie (`Secure` when `cookie_secure`).
 Server functions read it via `FullstackContext::extract::<HeaderMap, _>()`
 (`api::guard`); Axum handlers via `server::auth::user_from_headers`.
-`localStorage` only holds UI hints (`hermes-auth`, `hermes-role`) — never the
+`localStorage` only holds UI hints (`bifrost-auth`, `bifrost-role`) — never the
 token. `AuthGuard` is UX only; every protected endpoint checks the cookie.
 
 ### State management
@@ -159,9 +159,9 @@ For `data-theme` variants use the arbitrary variant syntax: `[[data-theme=light]
 ## Database
 
 **The whole database is encrypted with SQLCipher** (`libsqlite3-sys` feature
-`bundled-sqlcipher-vendored-openssl`). `HERMES_DB_KEY` (≥ 32 chars) is required to
+`bundled-sqlcipher-vendored-openssl`). `BIFROST_DB_KEY` (≥ 32 chars) is required to
 boot; put it in `.env` for `dx serve`. Legacy plaintext DBs are encrypted in
-place at boot. `hermes backup <dest>` writes an encrypted online copy (the
+place at boot. `bifrost backup <dest>` writes an encrypted online copy (the
 `sqlite3` CLI can't read the file). Windows builds of the vendored OpenSSL need
 a full Perl: `PERL=C:/Strawberry/perl/bin/perl.exe` (Git Bash's perl lacks modules).
 
@@ -171,9 +171,9 @@ For tests: `server::db::test_pool()` creates an in-memory DB with all migrations
 
 ## Configuration
 
-The primary configuration source is **`hermes.toml`** in the project root (or the path in `HERMES_CONFIG`). Environment variables always override TOML values. `.env` files are also loaded via `dotenvy`.
+The primary configuration source is **`bifrost.toml`** in the project root (or the path in `BIFROST_CONFIG`). Environment variables always override TOML values. `.env` files are also loaded via `dotenvy`.
 
-### hermes.toml sections
+### bifrost.toml sections
 
 ```toml
 [server]    host, port, base_url, log, max_upload_size, cookie_secure
@@ -191,7 +191,7 @@ When both `[storage.local]` and `[storage.s3]` are present the `StorageRouter` d
 
 | Env var | TOML field |
 |---------|-----------|
-| `HERMES_CONFIG` | — path to config file (default: `hermes.toml`) |
+| `BIFROST_CONFIG` | — path to config file (default: `bifrost.toml`) |
 | `HOST` | `server.host` |
 | `PORT` | `server.port` |
 | `BASE_URL` | `server.base_url` |
@@ -201,7 +201,7 @@ When both `[storage.local]` and `[storage.s3]` are present the `StorageRouter` d
 | `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | `turn.cloudflare_key_id` / `turn.cloudflare_api_token` |
 | `TURN_URLS` (comma-separated) / `TURN_USERNAME` / `TURN_CREDENTIAL` | `turn.urls` / `turn.username` / `turn.credential` |
 | `DATABASE_URL` | `database.url` |
-| `HERMES_DB_KEY` | `database.key` (required; SQLCipher key) |
+| `BIFROST_DB_KEY` | `database.key` (required; SQLCipher key) |
 | `ADMIN_EMAIL` | `admin.email` |
 | `ADMIN_PASSWORD` | `admin.password` |
 | `STORAGE_DEFAULT_QUOTA` | `storage.default_quota` |

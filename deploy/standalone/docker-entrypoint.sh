@@ -54,13 +54,13 @@ if [ -z "${BASE_URL:-}" ] && [ -n "${APP_DOMAIN}" ]; then
     export BASE_URL="https://${APP_DOMAIN}"
 fi
 
-mkdir -p /var/www/certbot /var/lib/hermes/uploads /etc/letsencrypt
+mkdir -p /var/www/certbot /var/lib/bifrost/uploads /etc/letsencrypt
 # Fix ownership only when needed (a recursive chown on every start is slow
 # once there are many uploads).
-if [ "$(stat -c %U /var/lib/hermes)" != "hermes" ]; then
-    chown -R hermes:hermes /var/lib/hermes
+if [ "$(stat -c %U /var/lib/bifrost)" != "bifrost" ]; then
+    chown -R bifrost:bifrost /var/lib/bifrost
 fi
-chown hermes:hermes /var/lib/hermes/uploads
+chown bifrost:bifrost /var/lib/bifrost/uploads
 
 render_nginx_config
 nginx -t

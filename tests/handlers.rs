@@ -19,8 +19,8 @@ use chrono::Utc;
 use tempfile::tempdir;
 use tower::ServiceExt;
 
-use hermes::models::Role;
-use hermes::server::{
+use bifrost::models::Role;
+use bifrost::server::{
     auth,
     config::StorageAppConfig,
     db::test_pool,

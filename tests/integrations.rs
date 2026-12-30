@@ -6,8 +6,8 @@
 
 use std::sync::{Arc, RwLock};
 
-use hermes::models::IntegrationSource;
-use hermes::server::{
+use bifrost::models::IntegrationSource;
+use bifrost::server::{
     config::{self, keys, S3StorageConfig, StorageAppConfig, TurnConfig},
     db::test_pool,
     integrations::Integrations,

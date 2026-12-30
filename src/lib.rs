@@ -1,7 +1,7 @@
-//! Hermes — file-sharing library crate.
+//! Bifrost — file-sharing library crate.
 //!
 //! Re-exports the public modules so integration tests in `tests/` can import
-//! them as `hermes::server::…` and `hermes::models::…`.
+//! them as `bifrost::server::…` and `bifrost::models::…`.
 
 pub mod api;
 pub mod app;

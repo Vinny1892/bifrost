@@ -14,5 +14,5 @@ node_modules
 e2e
 docs
 dist
-hermes.toml
+bifrost.toml
 *.md

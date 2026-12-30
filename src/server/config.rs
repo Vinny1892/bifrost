@@ -1,24 +1,24 @@
-//! Application configuration loaded from `hermes.toml` with env-var overrides.
+//! Application configuration loaded from `bifrost.toml` with env-var overrides.
 //!
 //! Loading priority (highest first):
 //! 1. Environment variables
-//! 2. `hermes.toml` (or path in `HERMES_CONFIG` env var)
+//! 2. `bifrost.toml` (or path in `BIFROST_CONFIG` env var)
 //! 3. Built-in defaults
 //!
-//! # Example `hermes.toml`
+//! # Example `bifrost.toml`
 //!
 //! ```toml
 //! [server]
 //! host     = "0.0.0.0"
 //! port     = 8080
 //! base_url = "http://localhost:8080"
-//! log      = "hermes=info"
+//! log      = "bifrost=info"
 //!
 //! [database]
-//! url = "sqlite:hermes.db"
+//! url = "sqlite:bifrost.db"
 //!
 //! [admin]
-//! email = "admin@hermes.local"
+//! email = "admin@bifrost.local"
 //!
 //! [storage]
 //! default_quota       = "1GB"
@@ -33,9 +33,9 @@ use sqlx::SqlitePool;
 
 // ── Top-level config ──────────────────────────────────────────────────────────
 
-/// Root configuration for the Hermes server.
+/// Root configuration for the Bifrost server.
 #[derive(Debug, Clone, Deserialize)]
-pub struct HermesConfig {
+pub struct BifrostConfig {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -98,7 +98,7 @@ pub struct TurnConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
-    /// SQLCipher key for the whole database file. Prefer the `HERMES_DB_KEY`
+    /// SQLCipher key for the whole database file. Prefer the `BIFROST_DB_KEY`
     /// env var; never commit it. Required to start the server.
     #[serde(default)]
     pub key: Option<String>,
@@ -239,7 +239,7 @@ impl Default for ServerConfig {
             host: "0.0.0.0".to_owned(),
             port: 8080,
             base_url: "http://localhost:8080".to_owned(),
-            log: "hermes=info".to_owned(),
+            log: "bifrost=info".to_owned(),
             max_upload_size: QuotaBytes::Bytes(DEFAULT_MAX_UPLOAD),
             cookie_secure: None,
         }
@@ -249,7 +249,7 @@ impl Default for ServerConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            url: "sqlite:hermes.db".to_owned(),
+            url: "sqlite:bifrost.db".to_owned(),
             key: None,
         }
     }
@@ -258,7 +258,7 @@ impl Default for DatabaseConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
-            email: "admin@hermes.local".to_owned(),
+            email: "admin@bifrost.local".to_owned(),
             password: None,
         }
     }
@@ -279,16 +279,16 @@ impl Default for StorageAppConfig {
 
 // ── Global ────────────────────────────────────────────────────────────────────
 
-static GLOBAL: std::sync::OnceLock<HermesConfig> = std::sync::OnceLock::new();
+static GLOBAL: std::sync::OnceLock<BifrostConfig> = std::sync::OnceLock::new();
 
 /// Stores the resolved config for code that has no Axum state (server functions).
-pub fn set_global(cfg: HermesConfig) {
+pub fn set_global(cfg: BifrostConfig) {
     let _ = GLOBAL.set(cfg);
 }
 
 /// The config stored by [`set_global`], or defaults (tests, tools).
-pub fn global() -> &'static HermesConfig {
-    GLOBAL.get_or_init(|| HermesConfig {
+pub fn global() -> &'static BifrostConfig {
+    GLOBAL.get_or_init(|| BifrostConfig {
         server: ServerConfig::default(),
         database: DatabaseConfig::default(),
         admin: AdminConfig::default(),
@@ -300,22 +300,33 @@ pub fn global() -> &'static HermesConfig {
 
 // ── Loader ────────────────────────────────────────────────────────────────────
 
-impl HermesConfig {
+/// Reads `name`, falling back to the pre-rename `legacy` variable.
+fn env_either(name: &str, legacy: &str) -> Option<String> {
+    std::env::var(name).or_else(|_| std::env::var(legacy)).ok()
+}
+
+impl BifrostConfig {
     /// Load configuration from the TOML file and apply env-var overrides.
     ///
-    /// File path: `HERMES_CONFIG` env var → `hermes.toml` in the current directory.
+    /// File path: `BIFROST_CONFIG` env var → `bifrost.toml` in the current directory.
     /// If no file is found, defaults are used.
     pub fn load() -> Self {
-        let path = std::env::var("HERMES_CONFIG")
-            .unwrap_or_else(|_| "hermes.toml".to_owned());
+        // HERMES_* / hermes.toml: names from before the rename, still honoured.
+        let path = env_either("BIFROST_CONFIG", "HERMES_CONFIG").unwrap_or_else(|| {
+            if !std::path::Path::new("bifrost.toml").exists() && std::path::Path::new("hermes.toml").exists() {
+                "hermes.toml".to_owned()
+            } else {
+                "bifrost.toml".to_owned()
+            }
+        });
 
-        let mut cfg: HermesConfig = if std::path::Path::new(&path).exists() {
+        let mut cfg: BifrostConfig = if std::path::Path::new(&path).exists() {
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
             toml::from_str(&text)
                 .unwrap_or_else(|e| panic!("invalid TOML in {path}: {e}"))
         } else {
-            HermesConfig {
+            BifrostConfig {
                 server: ServerConfig::default(),
                 database: DatabaseConfig::default(),
                 admin: AdminConfig::default(),
@@ -372,7 +383,7 @@ impl HermesConfig {
         if let Ok(v) = std::env::var("DATABASE_URL") {
             self.database.url = v;
         }
-        if let Ok(v) = std::env::var("HERMES_DB_KEY") {
+        if let Some(v) = env_either("BIFROST_DB_KEY", "HERMES_DB_KEY") {
             self.database.key = Some(v);
         }
         if let Ok(v) = std::env::var("ADMIN_EMAIL") {
@@ -488,17 +499,17 @@ pub mod keys {
     pub const EDITABLE: &[&str] = &[STORAGE_DEFAULT_QUOTA, STORAGE_DEFAULT_LOCAL_RATIO];
 }
 
-impl HermesConfig {
+impl BifrostConfig {
     /// Upsert all resolved config values into the `server_config` table.
     ///
-    /// Called once at boot after [`HermesConfig::load`].  Env-var / TOML
+    /// Called once at boot after [`BifrostConfig::load`].  Env-var / TOML
     /// values always win and overwrite whatever the frontend may have saved.
     pub async fn sync_to_db(&self, pool: &SqlitePool) -> anyhow::Result<()> {
         let quota_str = self.storage.default_quota.to_human();
 
         let now = chrono::Utc::now().to_rfc3339();
 
-        // Storage defaults are editable in Settings: hermes.toml only seeds
+        // Storage defaults are editable in Settings: bifrost.toml only seeds
         // them on first boot, so a restart never undoes the admin's choice.
         // An explicit env var still wins.
         let defaults = [

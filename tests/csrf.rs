@@ -12,7 +12,7 @@ use axum::{
 };
 use tower::ServiceExt;
 
-use hermes::server::csrf::{check, csrf_guard, origin_of, CsrfConfig, CsrfRejection};
+use bifrost::server::csrf::{check, csrf_guard, origin_of, CsrfConfig, CsrfRejection};
 
 const APP: &str = "https://airdrop.vinny.dev.br";
 const SERVER_FN: &str = "/api/get_session_user876157577076300450";
@@ -158,7 +158,7 @@ async fn pentest_repro_gets_403() {
         .header("host", "airdrop.vinny.dev.br")
         .header("origin", "https://evil.example")
         .header("content-type", "text/plain")
-        .header("cookie", "hermes_session=x")
+        .header("cookie", "bifrost_session=x")
         .body(Body::from("{}"))
         .unwrap();
     assert_eq!(status(req).await, StatusCode::FORBIDDEN);

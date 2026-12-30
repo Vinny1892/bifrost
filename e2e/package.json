@@ -1,5 +1,5 @@
 {
-  "name": "hermes-e2e",
+  "name": "bifrost-e2e",
   "private": true,
   "devDependencies": {
     "@playwright/test": "^1.48.0"

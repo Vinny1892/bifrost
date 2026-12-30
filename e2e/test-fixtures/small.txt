@@ -1,4 +1,4 @@
-Hermes E2E test fixture — small text file (~1 KB)
+Bifrost E2E test fixture — small text file (~1 KB)
 ================================================
 
 This file is used by the Playwright test suite to verify server-side upload,

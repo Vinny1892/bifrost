@@ -6,7 +6,7 @@
 //!
 //! # Authentication
 //!
-//! Login sets an HttpOnly `hermes_session` cookie; the browser sends it with
+//! Login sets an HttpOnly `bifrost_session` cookie; the browser sends it with
 //! every server-function call, upload and WebSocket. Functions that need a
 //! user call [`guard::current_user`] / [`guard::require_admin`]; the token is
 //! never readable from page scripts.

@@ -3,7 +3,7 @@
 [web.app]
 
 # HTML title tag content
-title = "hermes"
+title = "bifrost"
 
 # include `assets` in web platform
 [web.resource]

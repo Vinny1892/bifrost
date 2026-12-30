@@ -358,7 +358,7 @@ pub async fn purge_expired_user_sessions(pool: &SqlitePool) -> Result<u64> {
 // ── Session cookie ────────────────────────────────────────────────────────────
 
 /// Name of the HttpOnly cookie that carries the session token.
-pub const SESSION_COOKIE: &str = "hermes_session";
+pub const SESSION_COOKIE: &str = "bifrost_session";
 
 /// `Set-Cookie` value that stores `token`.
 ///
@@ -614,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn test_seed_creates_admin() {
         let pool = test_pool().await;
-        seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap();
+        seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
 
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&pool)
@@ -626,8 +626,8 @@ mod tests {
     #[tokio::test]
     async fn test_seed_is_idempotent() {
         let pool = test_pool().await;
-        seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap();
-        seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap(); // second call must not insert
+        seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
+        seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap(); // second call must not insert
 
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&pool)
@@ -674,7 +674,7 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_credentials() {
         let pool = test_pool().await;
-        seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap();
+        seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
 
         // wrong email
         assert!(login(&pool, "nobody@example.com", "pass").await.is_err());

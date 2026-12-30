@@ -1,5 +1,5 @@
 use chrono::Utc;
-use hermes::server::{auth, db::test_pool};
+use bifrost::server::{auth, db::test_pool};
 use uuid::Uuid;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -34,7 +34,7 @@ async fn insert_user(
 #[tokio::test]
 async fn seed_creates_admin_when_table_empty() {
     let pool = test_pool().await;
-    auth::seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap();
+    auth::seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
 
     let (email, role): (String, String) =
         sqlx::query_as("SELECT email, role FROM users LIMIT 1")
@@ -42,15 +42,15 @@ async fn seed_creates_admin_when_table_empty() {
             .await
             .unwrap();
 
-    assert_eq!(email, "admin@hermes.local");
+    assert_eq!(email, "admin@bifrost.local");
     assert_eq!(role, "ADMIN");
 }
 
 #[tokio::test]
 async fn seed_is_idempotent_when_users_exist() {
     let pool = test_pool().await;
-    auth::seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap();
-    auth::seed_admin_if_empty(&pool, "admin@hermes.local", None).await.unwrap(); // must not insert a second row
+    auth::seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
+    auth::seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap(); // must not insert a second row
 
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
@@ -69,7 +69,7 @@ async fn correct_credentials_return_login_response() {
     let resp = auth::login(&pool, "alice@example.com", "s3cret").await.unwrap();
 
     assert_eq!(resp.email, "alice@example.com");
-    assert_eq!(resp.role, hermes::models::auth::Role::User);
+    assert_eq!(resp.role, bifrost::models::auth::Role::User);
     assert!(!resp.token.is_empty());
 }
 
@@ -99,7 +99,7 @@ async fn admin_role_is_parsed_correctly() {
     insert_user(&pool, "admin@example.com", "pw", "ADMIN").await;
 
     let resp = auth::login(&pool, "admin@example.com", "pw").await.unwrap();
-    assert_eq!(resp.role, hermes::models::auth::Role::Admin);
+    assert_eq!(resp.role, bifrost::models::auth::Role::Admin);
 }
 
 #[tokio::test]
@@ -108,7 +108,7 @@ async fn guest_role_is_parsed_correctly() {
     insert_user(&pool, "guest@example.com", "pw", "GUEST").await;
 
     let resp = auth::login(&pool, "guest@example.com", "pw").await.unwrap();
-    assert_eq!(resp.role, hermes::models::auth::Role::Guest);
+    assert_eq!(resp.role, bifrost::models::auth::Role::Guest);
 }
 
 // ── Session validation ────────────────────────────────────────────────────────
@@ -122,7 +122,7 @@ async fn valid_token_resolves_to_user_info() {
     let info = auth::validate_session(&pool, &resp.token).await.unwrap();
 
     assert_eq!(info.email, "carol@example.com");
-    assert_eq!(info.role, hermes::models::auth::Role::User);
+    assert_eq!(info.role, bifrost::models::auth::Role::User);
     assert!(!info.id.is_empty());
 }
 
@@ -176,7 +176,7 @@ async fn each_login_creates_independent_session_token() {
 
 // ── Hardening ─────────────────────────────────────────────────────────────────
 
-use hermes::models::Role;
+use bifrost::models::Role;
 
 #[tokio::test]
 async fn login_locks_out_after_repeated_failures() {
@@ -260,7 +260,7 @@ async fn duplicate_email_is_rejected_case_insensitively() {
 fn session_token_is_read_from_cookie_or_bearer() {
     use axum::http::{header, HeaderMap, HeaderValue};
     let mut h = HeaderMap::new();
-    h.insert(header::COOKIE, HeaderValue::from_static("theme=dark; hermes_session=abc123; x=1"));
+    h.insert(header::COOKIE, HeaderValue::from_static("theme=dark; bifrost_session=abc123; x=1"));
     assert_eq!(auth::token_from_headers(&h).as_deref(), Some("abc123"));
 
     let mut h = HeaderMap::new();
