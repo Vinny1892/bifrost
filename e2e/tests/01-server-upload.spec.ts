@@ -53,7 +53,8 @@ test.describe('Server upload flow', () => {
   });
 
   test('POST /api/upload without a session is rejected with 401', async ({ baseURL }) => {
-    const anon = await playwrightRequest.newContext({ baseURL });
+    // newContext inherits the project's storageState (the admin cookie): clear it.
+    const anon = await playwrightRequest.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
     const response = await anon.post('/api/upload', {
       multipart: { file: { name: 'x.txt', mimeType: 'text/plain', buffer: Buffer.from('x') } },
     });
@@ -64,7 +65,8 @@ test.describe('Server upload flow', () => {
   test('file link requires a session (never works for anyone with the link)', async ({ request, baseURL }) => {
     const fileId = await uploadViaApi(request, 'private.txt', Buffer.from('private bytes'));
 
-    const anon = await playwrightRequest.newContext({ baseURL });
+    // newContext inherits the project's storageState (the admin cookie): clear it.
+    const anon = await playwrightRequest.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
     expect((await anon.get(`/f/${fileId}`)).status()).toBe(401);
     await anon.dispose();
 
@@ -74,7 +76,7 @@ test.describe('Server upload flow', () => {
   });
 
   test('opening a file link logged out goes to login and back', async ({ browser }) => {
-    const ctx = await browser.newContext(); // no session
+    const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } }); // no session
     const page = await ctx.newPage();
     await page.goto('/d/00000000-0000-0000-0000-000000000000');
     await page.waitForURL(/\/login\?next=\/d\//, { timeout: 15_000 });

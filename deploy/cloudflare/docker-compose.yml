@@ -23,6 +23,8 @@ services:
       HOST: "0.0.0.0"
       PORT: "8080"
       DATABASE_URL: "sqlite:/var/lib/hermes/hermes.db"
+      # Encrypts the whole database (SQLCipher). Required; keep a copy outside the server.
+      HERMES_DB_KEY: "${HERMES_DB_KEY:?set HERMES_DB_KEY in .env (openssl rand -hex 32)}"
       STORAGE_DIR: "/var/lib/hermes/uploads"
       RUST_LOG: "${RUST_LOG:-hermes=info}"
       # Public https URL configured on the tunnel (used to build share links and

@@ -1,5 +1,10 @@
 //! Root component and application routes.
 
+// `#[derive(Routable)]` expands to code that rustc ≥ 1.101 flags as
+// unreachable; the lint fires inside the macro output, which an attribute on
+// the enum does not reach.
+#![allow(unreachable_code)]
+
 use dioxus::prelude::*;
 use dioxus::document::eval;
 

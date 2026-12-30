@@ -37,7 +37,8 @@ test.describe('Share link flow', () => {
 
     // The share link downloads the file for signed-in users only.
     const shareUrl = new URL((await shareCode.textContent()) ?? '');
-    const anon = await playwrightRequest.newContext();
+    // newContext inherits the project's storageState (the admin cookie): clear it.
+    const anon = await playwrightRequest.newContext({ storageState: { cookies: [], origins: [] } });
     expect((await anon.get(shareUrl.toString(), { maxRedirects: 0 })).status()).toBe(401);
     await anon.dispose();
 

@@ -18,6 +18,8 @@ services:
       - "443:443"
     environment:
       DATABASE_URL: "sqlite:/var/lib/hermes/hermes.db"
+      # Encrypts the whole database (SQLCipher). Required; keep a copy outside the server.
+      HERMES_DB_KEY: "${HERMES_DB_KEY:?set HERMES_DB_KEY in .env (openssl rand -hex 32)}"
       STORAGE_DIR: "/var/lib/hermes/uploads"
       RUST_LOG: "${RUST_LOG:-hermes=info}"
       # Domain for the certificate; BASE_URL defaults to https://$APP_DOMAIN.

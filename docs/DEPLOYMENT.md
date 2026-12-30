@@ -24,50 +24,57 @@ it in. Never commit the real `.env`. The essentials:
 
 | Variable | Why |
 |---|---|
+| `HERMES_DB_KEY` | **Required.** The whole SQLite database is encrypted with it (SQLCipher, AES-256): users, sessions, file metadata and the Cloudflare tokens you save in Settings. Generate once with `openssl rand -hex 32` (at least 32 characters). Keep a copy outside the server: without it the database and its backups cannot be read. Changing it is not supported. |
 | `BASE_URL` | Public `https://` URL. |
 | `COOKIE_SECURE=true` | The session cookie is `HttpOnly; SameSite=Lax`, and with this also `Secure`. Defaults to true when `BASE_URL` is https. |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin, created only when the database has no users. If the password is unset, a random one is generated and printed **once** in the log (`docker logs`). A password you set is never logged. |
 | `MAX_UPLOAD_SIZE` | Per-file cap (default `2GB`; binary units). Behind Cloudflare Free keep `100MB`, Cloudflare's own request limit. |
 
-After the first login, go to **Settings** to change your password, create users
-(only admins can), set per-user quotas, and adjust the default quota.
+An existing unencrypted database (from an older version) is encrypted in place
+on the first boot with `HERMES_DB_KEY`.
 
-### Storage on Cloudflare R2
+After the first login, go to **Settings** to change your password, create
+users (only admins can), set per-user quotas and the default quota, and
+connect Cloudflare (next sections).
 
-R2 is S3-compatible. In the Cloudflare dashboard: **R2 → Create bucket**, then
-**Manage R2 API tokens → Create API token** with *Object Read & Write* on that
-bucket. Then set:
+### Storage on Cloudflare R2: Settings → Integrations
 
-```env
-S3_BUCKET=hermes
-S3_REGION=auto
-S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
-AWS_ACCESS_KEY_ID=<R2 access key id>
-AWS_SECRET_ACCESS_KEY=<R2 secret access key>
-```
+1. In the Cloudflare dashboard, go to **R2 → Create bucket**.
+2. Go to **R2 → Manage API tokens → Create API token**, with *Object Read & Write* on that bucket.
+3. In Hermes, open **Settings → Integrations → Cloudflare R2 storage**. Fill in the account ID (or the full `https://…r2.cloudflarestorage.com` endpoint), the bucket, the access key ID and the secret, then click **Test & save**.
 
-- The region is forced to `auto` whenever the endpoint is R2.
+- Hermes writes, reads back and deletes a tiny object before saving, so wrong credentials are refused and never break uploads.
+- Once saved, the R2 backend is active immediately, with no restart.
+- The credentials are stored in the encrypted database. The secret is write-only: it is never shown again. Leave the field empty to keep it when changing other fields.
+- **Send all to R2** makes every new upload go to R2. Otherwise the local/R2 ratio splits each user's quota, and that choice survives restarts.
 - Uploads stream to R2 as multipart with equal 8 MiB parts, which is what R2 requires. Nothing is buffered whole in memory.
-- To store **only** on R2, also set `STORAGE_DEFAULT_LOCAL_RATIO=0`. With both backends configured the ratio splits each user's quota between them, and the local `uploads/` directory is still created.
-- Credentials are read only from config/env. They are never written to the database or shown in the UI (older versions stored them; they are deleted on boot).
+- **Remove** is refused while files are still stored on R2; they expire within 7 days.
 - Optional: an R2 lifecycle rule deleting objects older than 8 days is a safety net in case the hourly cleanup is ever down.
 
-### P2P relay: Cloudflare Realtime TURN
+You can also set it through the environment instead (`S3_BUCKET`, `S3_REGION=auto`,
+`S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). Environment values
+win and show as read-only in Settings, and are never written to the database.
 
-Direct WebRTC fails behind symmetric NAT / CGNAT (mobile networks, many
-corporate networks). A TURN relay fixes that. In the dashboard: **Realtime →
-TURN Server → Create**, then set:
+### P2P relay: Cloudflare Realtime TURN in Settings → Integrations
 
-```env
-CF_TURN_KEY_ID=<TURN key id>
-CF_TURN_API_TOKEN=<TURN key API token>
-```
+Direct WebRTC fails behind symmetric NAT or CGNAT (mobile networks, many
+corporate networks). A TURN relay fixes that.
 
-Peers call `GET /api/ice-config?session=<id>` and the server generates
+1. In the dashboard, go to **Realtime → TURN Server → Create**.
+2. In Hermes, open **Settings → Integrations → Cloudflare TURN**. Fill in the key ID and API token, then click **Test & save**.
+
+Hermes asks Cloudflare for credentials before saving, and the relay is active
+immediately.
+
+Peers call `GET /api/ice-config?session=<id>`, and the server generates
 4-hour credentials per request. It answers only to signed-in users and only for
-live P2P sessions, so the credentials are never public. A self-hosted coturn works too:
-`TURN_URLS=turn:turn.example.com:3478`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
-With neither, peers use public STUN only.
+live P2P sessions, so the credentials are never public.
+
+Alternatives through the environment (read-only in Settings):
+- `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN`;
+- a self-hosted coturn: `TURN_URLS=turn:turn.example.com:3478`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
+
+With none of them, peers use public STUN only.
 
 ---
 
@@ -137,8 +144,9 @@ Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
 sh deploy/backup.sh <container-name> ./backups
 ```
 
-This takes an online SQLite `.backup` (safe while running) and a tarball of
-`uploads/`, using a throwaway Alpine container. Objects in R2 are not
+This runs `hermes backup` inside the container: an online, consistent copy of
+the database, still encrypted with the same `HERMES_DB_KEY`. It also makes a
+tarball of `uploads/` (local files are not encrypted by Hermes). Objects in R2 are not
 included: back up the bucket separately if needed. The header of
 `deploy/backup.sh` explains how to restore.
 

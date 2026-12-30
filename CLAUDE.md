@@ -51,6 +51,7 @@ src/
     upload.rs      — POST /api/upload (streaming, auth, size/quota limits)
     download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
     ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
+    integrations.rs — R2/TURN set in Settings: load, test, save (encrypted DB), live reload
     sessions.rs    — P2P session CRUD (create, get, close, purge)
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
     cleanup.rs     — background task: purge expired files & sessions hourly
@@ -97,7 +98,8 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 | `login_user` / `logout_user` / `get_session_user` | Session via HttpOnly `hermes_session` cookie |
 | `change_password(current, new)` | Signed in; revokes the user's other sessions |
 | `list_users` / `create_user` / `delete_user` / `reset_user_password` / `set_user_quota` | Admin |
-| `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable; credentials never stored |
+| `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable (persist across restarts unless set by env); integration keys excluded |
+| `get_integrations` / `save_r2` / `clear_r2` / `save_turn` / `clear_turn` | Admin; Cloudflare R2 + TURN saved in the encrypted DB, tested before saving, applied live; secrets write-only |
 | `get_file_info(file_id)` | Signed in; returns `FileInfo` for the download page |
 | `generate_share_link(file_id)` | Uploader or admin; 10-min share token |
 | `create_p2p_session()` | Signed in; creates a signaling session |
@@ -156,6 +158,13 @@ For `data-theme` variants use the arbitrary variant syntax: `[[data-theme=light]
 
 ## Database
 
+**The whole database is encrypted with SQLCipher** (`libsqlite3-sys` feature
+`bundled-sqlcipher-vendored-openssl`). `HERMES_DB_KEY` (≥ 32 chars) is required to
+boot; put it in `.env` for `dx serve`. Legacy plaintext DBs are encrypted in
+place at boot. `hermes backup <dest>` writes an encrypted online copy (the
+`sqlite3` CLI can't read the file). Windows builds of the vendored OpenSSL need
+a full Perl: `PERL=C:/Strawberry/perl/bin/perl.exe` (Git Bash's perl lacks modules).
+
 SQLite via `sqlx` (no compile-time macros — uses `sqlx::query(...)` to avoid requiring `DATABASE_URL` at build time). Migrations are in `migrations/` and run automatically on startup.
 
 For tests: `server::db::test_pool()` creates an in-memory DB with all migrations applied.
@@ -192,6 +201,7 @@ When both `[storage.local]` and `[storage.s3]` are present the `StorageRouter` d
 | `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | `turn.cloudflare_key_id` / `turn.cloudflare_api_token` |
 | `TURN_URLS` (comma-separated) / `TURN_USERNAME` / `TURN_CREDENTIAL` | `turn.urls` / `turn.username` / `turn.credential` |
 | `DATABASE_URL` | `database.url` |
+| `HERMES_DB_KEY` | `database.key` (required; SQLCipher key) |
 | `ADMIN_EMAIL` | `admin.email` |
 | `ADMIN_PASSWORD` | `admin.password` |
 | `STORAGE_DEFAULT_QUOTA` | `storage.default_quota` |

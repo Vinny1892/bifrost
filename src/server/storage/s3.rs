@@ -55,6 +55,22 @@ impl S3Storage {
     }
 }
 
+impl S3Storage {
+    /// Proves the credentials work: writes, reads back and deletes a tiny
+    /// object. Used before saving credentials from the admin UI.
+    pub async fn check(&self) -> Result<(), StorageError> {
+        let key = format!(".hermes-connection-test-{}", uuid::Uuid::new_v4().simple());
+        self.put(&key, Bytes::from_static(b"ok")).await?;
+        let back = self.get(&key).await;
+        let _ = self.delete(&key).await;
+        match back {
+            Ok(b) if &b[..] == b"ok" => Ok(()),
+            Ok(_) => Err(StorageError::Other("read back different bytes".to_owned())),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[async_trait]
 impl StorageBackend for S3Storage {
     async fn put(&self, key: &str, data: Bytes) -> Result<(), StorageError> {

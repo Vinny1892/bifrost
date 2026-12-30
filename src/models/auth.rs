@@ -20,10 +20,10 @@ impl Role {
     }
 }
 
-impl TryFrom<&str> for Role {
-    type Error = String;
+impl std::str::FromStr for Role {
+    type Err = String;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ADMIN" => Ok(Role::Admin),
             "USER" => Ok(Role::User),

@@ -12,7 +12,7 @@ env:
 jobs:
   test:
     name: Unit & integration tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -30,7 +30,7 @@ jobs:
 
   build:
     name: Build Hermes binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -64,7 +64,7 @@ jobs:
   e2e:
     name: Playwright E2E
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -108,7 +108,7 @@ jobs:
 
   docker:
     name: Docker image (build + /healthz smoke test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -144,6 +144,7 @@ jobs:
           docker run -d --name hermes-ci -p 8080:8080 \
             -v hermes_ci_data:/var/lib/hermes \
             -e BASE_URL=http://localhost:8080 \
+            -e HERMES_DB_KEY=ci-only-database-key-0123456789abcdef \
             hermes:ci
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:8080/healthz; then

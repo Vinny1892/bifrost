@@ -35,19 +35,20 @@ fn internal(e: impl std::fmt::Display) -> HandlerError {
 
 /// Rejects requests without a valid session: browsers go to the login page
 /// (and back to `path` afterwards), API clients get `401`.
-async fn require_session(state: &AppState, headers: &HeaderMap, path: &str) -> Result<(), Response> {
+/// Returns the rejection response, or `None` when the session is valid.
+async fn reject_without_session(state: &AppState, headers: &HeaderMap, path: &str) -> Option<Response> {
     if super::auth::user_from_headers(&state.db, headers).await.is_ok() {
-        return Ok(());
+        return None;
     }
     let wants_html = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
-    if wants_html {
-        Err(Redirect::to(&format!("/login?next={path}")).into_response())
+    Some(if wants_html {
+        Redirect::to(&format!("/login?next={path}")).into_response()
     } else {
-        Err((StatusCode::UNAUTHORIZED, "not authenticated").into_response())
-    }
+        (StatusCode::UNAUTHORIZED, "not authenticated").into_response()
+    })
 }
 
 /// Handles `GET /f/{file_id}` (signed-in users only).
@@ -55,9 +56,11 @@ pub async fn download_handler(
     State(state): State<AppState>,
     Path(file_id): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<Response<Body>, Response> {
-    require_session(&state, &headers, &format!("/f/{file_id}")).await?;
-    stream_file(&state, &file_id.to_string()).await.map_err(IntoResponse::into_response)
+) -> Response {
+    if let Some(rejection) = reject_without_session(&state, &headers, &format!("/f/{file_id}")).await {
+        return rejection;
+    }
+    stream_file(&state, &file_id.to_string()).await.into_response()
 }
 
 /// Handles `GET /share/{token}` (signed-in users only): downloads the file
@@ -66,13 +69,15 @@ pub async fn share_link_handler(
     State(state): State<AppState>,
     Path(token): Path<String>,
     headers: HeaderMap,
-) -> Result<Response<Body>, Response> {
+) -> Response {
     // Tokens are hex; anything else can't exist and must not reach the redirect URL.
     if token.is_empty() || token.len() > 64 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err((StatusCode::NOT_FOUND, "link not found or expired").into_response());
+        return (StatusCode::NOT_FOUND, "link not found or expired").into_response();
     }
-    require_session(&state, &headers, &format!("/share/{token}")).await?;
-    share_download(&state, &token).await.map_err(IntoResponse::into_response)
+    if let Some(rejection) = reject_without_session(&state, &headers, &format!("/share/{token}")).await {
+        return rejection;
+    }
+    share_download(&state, &token).await.into_response()
 }
 
 async fn share_download(state: &AppState, token: &str) -> Result<Response<Body>, HandlerError> {
