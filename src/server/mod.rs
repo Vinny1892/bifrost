@@ -15,6 +15,7 @@
 //! | [`auth`] | Passwords, sessions, session cookie, user management |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 //! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
+//! | [`tokens`] | Personal upload tokens (iPhone Shortcut) |
 
 pub mod auth;
 pub mod cleanup;
@@ -27,4 +28,5 @@ pub mod integrations;
 pub mod sessions;
 pub mod signaling;
 pub mod storage;
+pub mod tokens;
 pub mod upload;

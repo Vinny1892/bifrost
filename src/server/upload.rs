@@ -52,7 +52,7 @@ fn internal(e: impl std::fmt::Display) -> HandlerError {
 ///
 /// # Errors
 ///
-/// * `401` — no valid session.
+/// * `401` — no valid session or upload token.
 /// * `411` — no `Content-Length` (needed to check size and quota up front).
 /// * `413` — larger than `max_upload_size` or the user's remaining quota.
 /// * `400` — malformed multipart body or missing `file` field.
@@ -62,9 +62,15 @@ pub async fn upload_handler(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<Json<UploadResponse>, HandlerError> {
-    let user = auth::user_from_headers(&state.db, &headers)
-        .await
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "not authenticated".to_owned()))?;
+    // The session cookie, or a personal upload token (iPhone Shortcut) as
+    // `Authorization: Bearer bft_…`. Upload tokens work only here.
+    let user = match auth::token_from_headers(&headers) {
+        Some(t) if t.starts_with(crate::server::tokens::PREFIX) => {
+            crate::server::tokens::authenticate(&state.db, &t).await
+        }
+        _ => auth::user_from_headers(&state.db, &headers).await,
+    }
+    .map_err(|_| (StatusCode::UNAUTHORIZED, "not authenticated".to_owned()))?;
 
     let declared: u64 = headers
         .get(header::CONTENT_LENGTH)

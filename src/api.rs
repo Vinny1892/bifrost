@@ -17,8 +17,8 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AppConfigEntry, CreateSessionResponse, FileInfo, IntegrationStatus, LoginResponse,
-    ShareLinkResponse, UserInfo, UserSummary,
+    ApiTokenInfo, AppConfigEntry, CreateSessionResponse, CreatedApiToken, FileInfo,
+    IntegrationStatus, LoginResponse, MyFile, ShareLinkResponse, UserInfo, UserSummary,
 };
 
 /// Message returned when the request carries no valid session.
@@ -448,4 +448,63 @@ pub async fn create_p2p_session() -> Result<CreateSessionResponse, ServerFnError
     crate::server::sessions::create_session(crate::server::db::global_pool(), base_url)
         .await
         .map_err(guard::internal)
+}
+
+// ── My files ──────────────────────────────────────────────────────────────────
+
+/// The signed-in user's own files that have not expired, newest first (at
+/// most 50): what they sent from another device shows up here.
+#[server]
+pub async fn list_my_files() -> Result<Vec<MyFile>, ServerFnError> {
+    use sqlx::Row;
+    let (user, _) = guard::current_user().await?;
+    let rows = sqlx::query(
+        "SELECT id, filename, size, created_at, expires_at FROM files
+         WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 50",
+    )
+    .bind(&user.id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .fetch_all(crate::server::db::global_pool())
+    .await
+    .map_err(guard::internal)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| MyFile {
+            id: r.get("id"),
+            filename: r.get("filename"),
+            size: r.get("size"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+        })
+        .collect())
+}
+
+// ── Personal upload tokens ────────────────────────────────────────────────────
+
+/// Creates an upload token (iPhone Shortcut). The token is returned only here.
+#[server]
+pub async fn create_api_token(name: String) -> Result<CreatedApiToken, ServerFnError> {
+    let (user, _) = guard::current_user().await?;
+    if user.role == crate::models::Role::Guest {
+        return Err(guard::forbidden("guests cannot upload"));
+    }
+    crate::server::tokens::create(crate::server::db::global_pool(), &user.id, &name)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server]
+pub async fn list_api_tokens() -> Result<Vec<ApiTokenInfo>, ServerFnError> {
+    let (user, _) = guard::current_user().await?;
+    crate::server::tokens::list(crate::server::db::global_pool(), &user.id)
+        .await
+        .map_err(guard::internal)
+}
+
+#[server]
+pub async fn revoke_api_token(id: String) -> Result<(), ServerFnError> {
+    let (user, _) = guard::current_user().await?;
+    crate::server::tokens::revoke(crate::server::db::global_pool(), &user.id, &id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
 }

@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 
 use crate::api::{
-    change_password, clear_r2, clear_turn, create_user, delete_user, get_app_config,
-    get_integrations, get_session_user, list_users, reset_user_password, save_r2, save_turn,
-    set_app_config, set_user_quota,
+    change_password, clear_r2, clear_turn, create_api_token, create_user, delete_user,
+    get_app_config, get_integrations, get_session_user, list_api_tokens, list_users,
+    reset_user_password, revoke_api_token, save_r2, save_turn, set_app_config, set_user_quota,
 };
 use crate::models::{IntegrationSource, Role};
 
@@ -205,6 +205,7 @@ const SECTIONS: &[Section] = &[
 pub fn Settings() -> Element {
     let me = use_resource(get_session_user);
     let is_admin = matches!(me.read().as_ref(), Some(Ok(u)) if u.role == Role::Admin);
+    let can_upload = matches!(me.read().as_ref(), Some(Ok(u)) if u.role != Role::Guest);
 
     rsx! {
         div { class: "page-wrapper",
@@ -225,6 +226,10 @@ pub fn Settings() -> Element {
                 }
 
                 AccountSection {}
+
+                if can_upload {
+                    UploadTokensSection {}
+                }
 
                 if is_admin {
                     UsersSection {}
@@ -318,6 +323,114 @@ fn AccountSection() -> Element {
             div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
                 Status { state: state.read().clone() }
                 button { class: BTN, r#type: "submit", "Change password" }
+            }
+        }
+    }
+}
+
+// ── Upload tokens (iPhone Shortcut) ───────────────────────────────────────────
+
+/// Personal tokens that let the iPhone Shortcut upload files as this user.
+/// A token can only upload; it is shown once, then only its name is kept.
+#[component]
+fn UploadTokensSection() -> Element {
+    let mut tokens = use_resource(list_api_tokens);
+    let mut name = use_signal(|| "iPhone".to_owned());
+    let mut created = use_signal(|| Option::<String>::None);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    #[allow(unused_mut)]
+    let mut upload_url = use_signal(|| "/api/upload".to_owned());
+    use_effect(move || {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(origin) = web_sys::window().and_then(|w| w.location().origin().ok()) {
+            upload_url.set(format!("{origin}/api/upload"));
+        }
+    });
+
+    let create = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let n = name.read().clone();
+        spawn(async move {
+            match create_api_token(n).await {
+                Ok(t) => {
+                    created.set(Some(t.token));
+                    state.set(Some(Ok(format!("Token \"{}\" created — copy it now, it is shown only once", t.info.name))));
+                    tokens.restart();
+                }
+                Err(e) => state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    rsx! {
+        form { class: CARD, onsubmit: create,
+            h2 { class: H2, "iPhone Shortcut" }
+            p { class: "text-[0.8rem] text-[var(--text-muted)] leading-relaxed",
+                "Send files from the iPhone share sheet. In the Shortcuts app, make a shortcut that shows in the "
+                "share sheet and accepts files, with one action, Get Contents of URL: method POST, URL "
+                code { class: "text-[var(--accent)]", "{upload_url}" }
+                ", header Authorization = "
+                code { class: "text-[var(--accent)]", "Bearer <token>" }
+                ", request body Form with a field named "
+                code { class: "text-[var(--accent)]", "file" }
+                " of type File set to Shortcut Input. The file then shows up under My files on every device."
+            }
+            if let Some(ref token) = *created.read() {
+                div { class: "flex flex-col gap-[0.45rem]",
+                    span { class: LABEL, "Your token (shown once)" }
+                    input { class: "{INPUT} font-mono", readonly: true, value: "{token}",
+                        onfocus: move |_| {
+                            #[cfg(target_arch = "wasm32")]
+                            spawn(async move { let _ = dioxus::document::eval("document.activeElement.select()").await; });
+                        },
+                    }
+                }
+            }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "token-name", "Token name" }
+                input { id: "token-name", class: INPUT, maxlength: 60,
+                    value: "{name}", oninput: move |e| name.set(e.value()) }
+            }
+            match &*tokens.read() {
+                Some(Ok(list)) if !list.is_empty() => rsx! {
+                    ul { class: "flex flex-col",
+                        for t in list.iter().cloned() {
+                            li { key: "{t.id}", class: "flex items-center gap-3 py-2 border-b border-[var(--border)] last:border-b-0",
+                                div { class: "flex-1 min-w-0 flex flex-col",
+                                    span { class: "text-[0.85rem] text-[var(--text)] truncate", "{t.name}" }
+                                    span { class: "text-[0.72rem] text-[var(--text-muted)]",
+                                        match t.last_used_at.as_deref() {
+                                            Some(at) => format!("last used {}", at.get(..10).unwrap_or(at)),
+                                            None => "never used".to_owned(),
+                                        }
+                                    }
+                                }
+                                button { class: BTN_DANGER, r#type: "button",
+                                    onclick: move |_| {
+                                        let id = t.id.clone();
+                                        spawn(async move {
+                                            match revoke_api_token(id).await {
+                                                Ok(()) => {
+                                                    created.set(None);
+                                                    state.set(Some(Ok("Token revoked".into())));
+                                                    tokens.restart();
+                                                }
+                                                Err(e) => state.set(Some(Err(clean_err(e)))),
+                                            }
+                                        });
+                                    },
+                                    "Revoke"
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => rsx! {},
+            }
+            div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
+                Status { state: state.read().clone() }
+                button { class: BTN, r#type: "submit", "Create token" }
             }
         }
     }

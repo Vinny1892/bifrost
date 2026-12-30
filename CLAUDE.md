@@ -52,6 +52,7 @@ src/
     download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
     ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
     integrations.rs — R2/TURN set in Settings: load, test, save (encrypted DB), live reload
+    tokens.rs      — personal upload tokens (iPhone Shortcut): create, list, revoke, authenticate
     sessions.rs    — P2P session CRUD (create, get, close, purge)
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
     cleanup.rs     — background task: purge expired files & sessions hourly
@@ -82,7 +83,7 @@ an account from an admin.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/upload` | Signed in. Streaming multipart upload → `{ file_id, download_url: "/d/…" }`; 401/411/413 |
+| `POST` | `/api/upload` | Signed in, or `Authorization: Bearer bft_…` (personal upload token, upload only). Streaming multipart upload → `{ file_id, download_url: "/d/…" }`; 401/411/413 |
 | `GET`  | `/f/:file_id` | Signed in. Streams the file (`octet-stream`, attachment, nosniff); browsers without session → `/login?next=` |
 | `GET`  | `/share/:token` | Signed in. Streams the file behind a 10-min token (no redirect to the ID) |
 | `GET`  | `/api/ice-config?session=` | Signed in; ICE servers for a live P2P session (404 otherwise) |
@@ -101,6 +102,8 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 | `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable (persist across restarts unless set by env); integration keys excluded |
 | `get_integrations` / `save_r2` / `clear_r2` / `save_turn` / `clear_turn` | Admin; Cloudflare R2 + TURN saved in the encrypted DB, tested before saving, applied live; secrets write-only |
 | `get_file_info(file_id)` | Signed in; returns `FileInfo` for the download page |
+| `list_my_files()` | Signed in; own unexpired files, newest first (home "My files") |
+| `create_api_token` / `list_api_tokens` / `revoke_api_token` | Signed in (not guests); personal upload tokens for the iPhone Shortcut, shown once, SHA-256 stored — see `docs/IPHONE_SHORTCUT.md` |
 | `generate_share_link(file_id)` | Uploader or admin; 10-min share token |
 | `create_p2p_session()` | Signed in; creates a signaling session |
 

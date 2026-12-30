@@ -32,3 +32,13 @@ pub struct FileInfo {
     pub mime_type: String,
     pub expires_at: DateTime<Utc>,
 }
+
+/// One of the signed-in user's own stored files, for the "my files" list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MyFile {
+    pub id: String,
+    pub filename: String,
+    pub size: i64,
+    pub created_at: String,
+    pub expires_at: String,
+}

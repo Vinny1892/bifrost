@@ -1,7 +1,7 @@
 //! File uploader component.
 //!
 //! Renders a drag-and-drop / click-to-browse file input. When the user selects
-//! files, they are streamed to `POST /api/upload` with `XMLHttpRequest` (for
+//! files (or pastes them with Ctrl+V), they are streamed to `POST /api/upload` with `XMLHttpRequest` (for
 //! progress). The session cookie goes along automatically.
 
 use dioxus::prelude::*;
@@ -86,6 +86,20 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
                         start(e.dataTransfer.files);
                     }});
                     if (input) input.addEventListener("change", () => start(input.files));
+                    // Ctrl+V / Cmd+V with a file or screenshot uploads it. One
+                    // document listener; it calls whichever uploader is mounted.
+                    window.__bifrostPaste = (files) => {{ if (document.body.contains(el)) start(files); }};
+                    if (!window.__bifrostPasteBound) {{
+                        window.__bifrostPasteBound = true;
+                        document.addEventListener("paste", e => {{
+                            const t = e.target;
+                            if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+                            const files = e.clipboardData && e.clipboardData.files;
+                            if (!files || files.length === 0 || !window.__bifrostPaste) return;
+                            e.preventDefault();
+                            window.__bifrostPaste(files);
+                        }});
+                    }}
                 "#));
 
                 while let Ok(msg) = ev.recv::<serde_json::Value>().await {
@@ -155,7 +169,7 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
                     span { class: "drop-zone-hint drop-zone-uploading", "uploading {progress}%" }
                     span { class: "drop-zone-hint-sub", "please wait" }
                 } else {
-                    span { class: "drop-zone-hint", "drop files here or click to browse" }
+                    span { class: "drop-zone-hint", "drop, paste or click to browse" }
                     span { class: "drop-zone-hint-sub", "stored 7 days · only signed-in users can download" }
                 }
             }

@@ -69,3 +69,19 @@ pub struct UserSummary {
     /// Per-user quota override: `None` = global default, `Some(0)` = unlimited.
     pub quota_bytes: Option<i64>,
 }
+
+/// A personal upload token as listed in Settings (never the token itself).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiTokenInfo {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// Returned once when a token is created: the only time it is shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreatedApiToken {
+    pub info: ApiTokenInfo,
+    pub token: String,
+}

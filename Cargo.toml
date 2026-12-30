@@ -20,6 +20,7 @@ uuid = { version = "1", features = ["v4", "serde", "js"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "1"
 tracing = "0.1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
 # WASM-only: enable the JS RNG backend required by uuid v4 in the browser
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -46,6 +47,7 @@ rand = "0.8"
 object_store = { version = "0.11", features = ["aws"] }
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

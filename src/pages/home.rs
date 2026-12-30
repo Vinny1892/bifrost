@@ -9,7 +9,7 @@ use crate::app::Route;
 
 use crate::{
     api::{create_p2p_session, generate_share_link},
-    components::FileUploader,
+    components::{FileUploader, MyFiles},
     models::UploadResponse,
 };
 
@@ -20,6 +20,7 @@ pub fn Home() -> Element {
     let mut upload_result = use_signal(|| Option::<UploadResponse>::None);
     let mut share_url = use_signal(|| Option::<String>::None);
     let mut share_error = use_signal(|| Option::<String>::None);
+    let mut files_refresh = use_signal(|| 0u32);
     let mut click_count = use_signal(|| 0u32);
     let mut easter_egg = use_signal(|| false);
     // Quantos caracteres de " e Renato" já foram revelados (0..=9)
@@ -74,6 +75,7 @@ pub fn Home() -> Element {
         upload_result.set(Some(resp));
         share_url.set(None);
         share_error.set(None);
+        files_refresh += 1;
     };
 
     let on_generate_link = move |_| {
@@ -205,6 +207,8 @@ pub fn Home() -> Element {
             } else {
                 P2pPanel {}
             }
+
+            MyFiles { refresh: files_refresh() }
         }
     }
 }
@@ -419,9 +423,10 @@ fn WebRtcWidget(session_id: String) -> Element {
                     div { class: "mt-3",
                         ShareLinkWidget {
                             label: "share with receiver · must sign in".to_string(),
-                            url: full_receive_url_clone,
+                            url: full_receive_url_clone.clone(),
                         }
                     }
+                    QrCode { url: full_receive_url_clone }
                 }
             }
 
@@ -488,4 +493,34 @@ fn WebRtcWidget(session_id: String) -> Element {
 enum TransferMode {
     ServerUpload,
     P2P,
+}
+
+// ── QR code ───────────────────────────────────────────────────────────────────
+
+/// The receive link as a QR code: point the phone's camera at it.
+#[component]
+fn QrCode(url: String) -> Element {
+    use qrcode::render::svg;
+    let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+        return rsx! {};
+    };
+    let image = code
+        .render::<svg::Color>()
+        .min_dimensions(176, 176)
+        .dark_color(svg::Color("#0b0b12"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    rsx! {
+        div { class: "flex items-center gap-4",
+            div {
+                class: "shrink-0 p-2 bg-white rounded-[var(--radius)] leading-none",
+                role: "img",
+                aria_label: "QR code of the receive link",
+                dangerous_inner_html: "{image}",
+            }
+            p { class: "text-[0.8rem] text-[var(--text-muted)] leading-relaxed",
+                "On the phone: point the camera here, sign in if asked, and the transfer opens."
+            }
+        }
+    }
 }

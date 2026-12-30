@@ -26,6 +26,7 @@ use bifrost::server::{
     db::test_pool,
     download::{download_handler, health_handler, share_link_handler},
     storage::{BackendKind, LocalStorage, StorageRouter},
+    tokens,
     upload::{insert_test_file, upload_handler, AppState},
 };
 
@@ -407,6 +408,73 @@ async fn share_token_grants_download_to_other_signed_in_users() {
 }
 
 // ── Upload handler ────────────────────────────────────────────────────────────
+
+fn bearer_upload(token: &str, ct: &str, body: Bytes) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/upload")
+        .header("content-type", ct)
+        .header("content-length", body.len())
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn upload_with_personal_token_stores_file_owned_by_user() {
+    let (app, db, _router, _dir) = setup().await;
+    let user = auth::create_user(&db, "phone@example.com", "correct-horse-battery", Role::User).await.unwrap();
+    let created = tokens::create(&db, &user.id, "iPhone").await.unwrap();
+
+    let (ct, body) = make_multipart("photo.jpg", "image/jpeg", b"jpeg bytes");
+    let resp = app.oneshot(bearer_upload(&created.token, &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT u.email FROM files f JOIN users u ON u.id = f.user_id WHERE f.filename = 'photo.jpg'",
+    )
+    .fetch_optional(&db)
+    .await
+    .unwrap();
+    assert_eq!(owner.as_deref(), Some("phone@example.com"));
+    let used: Option<String> = sqlx::query_scalar("SELECT last_used_at FROM api_tokens").fetch_one(&db).await.unwrap();
+    assert!(used.is_some());
+}
+
+#[tokio::test]
+async fn revoked_or_unknown_token_cannot_upload() {
+    let (app, db, _router, _dir) = setup().await;
+    let user = auth::create_user(&db, "gone@example.com", "correct-horse-battery", Role::User).await.unwrap();
+    let created = tokens::create(&db, &user.id, "old phone").await.unwrap();
+    tokens::revoke(&db, &user.id, &created.info.id).await.unwrap();
+
+    let (ct, body) = make_multipart("a.txt", "text/plain", b"x");
+    let resp = app.clone().oneshot(bearer_upload(&created.token, &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let (ct, body) = make_multipart("a.txt", "text/plain", b"x");
+    let resp = app.oneshot(bearer_upload("bft_not-a-token", &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn personal_token_does_not_work_as_a_session() {
+    let (app, db, _router, _dir) = setup().await;
+    let user = auth::create_user(&db, "owner@example.com", "correct-horse-battery", Role::User).await.unwrap();
+    let created = tokens::create(&db, &user.id, "iPhone").await.unwrap();
+    let id = "aaaaaaaa-bb00-0000-0000-0000000000a1";
+    insert_test_file(&db, id, "secret.pdf", 7).await;
+    set_owner(&db, id, "owner@example.com").await;
+
+    let req = Request::builder()
+        .uri(format!("/f/{id}"))
+        .header("authorization", format!("Bearer {}", created.token))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(auth::validate_session(&db, &created.token).await.is_err());
+}
 
 #[tokio::test]
 async fn upload_without_session_returns_401() {
