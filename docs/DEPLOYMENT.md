@@ -1,7 +1,7 @@
 # Hermes deployment guide
 
 One `Dockerfile` with named targets builds every deployment. The build runs
-`dx build --platform web --release` (dioxus-cli pinned to 0.7.5, matching
+`dx build --platform web --release` (dioxus-cli pinned to 0.7.10, matching
 `Cargo.lock`), so the WASM bundle and its `asset!()` references always match
 the server binary.
 

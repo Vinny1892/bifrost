@@ -10,14 +10,15 @@
 # The build MUST go through `dx build`: a separate `cargo build` of the server
 # skips the dx asset pipeline and breaks every `asset!()` reference.
 
-ARG RUST_VERSION=1.95
+# Must equal `channel` in rust-toolchain.toml (CI enforces it).
+ARG RUST_VERSION=1.101.0
 ARG DEBIAN_SUITE=bookworm
 
 # ── dx CLI (own layer: rebuilt only when the version changes) ────────────────
 FROM rust:${RUST_VERSION}-${DEBIAN_SUITE} AS toolchain
 
 # Must match the `dioxus` version resolved in Cargo.lock.
-ARG DIOXUS_CLI_VERSION=0.7.5
+ARG DIOXUS_CLI_VERSION=0.7.10
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends clang libsqlite3-dev pkg-config \
@@ -51,7 +52,7 @@ COPY tests ./tests
 # The target dir is a cache mount (incremental rebuilds), so the bundle is copied
 # out to /out inside the same RUN.
 #
-# The bundle lands in target/dx/<crate>/release/web/. dx 0.7.5 names the server
+# The bundle lands in target/dx/<crate>/release/web/. dx 0.7.x names the server
 # binary `server`; older versions used the crate name (`hermes`). We accept both
 # and normalise it to /out/app/hermes. dioxus-server looks for `public/` next to
 # the executable, so the whole bundle directory is copied as-is.

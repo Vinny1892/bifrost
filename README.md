@@ -58,7 +58,7 @@ Production: see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ```bash
 # Install Dioxus CLI
-cargo install dioxus-cli --version 0.7.5 --locked
+cargo install dioxus-cli --version 0.7.10 --locked
 
 # Run in development mode (hot-reload)
 dx serve --platform web
