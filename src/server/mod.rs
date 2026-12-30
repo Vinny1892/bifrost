@@ -14,10 +14,12 @@
 //! | [`cleanup`] | Background task that deletes expired files/sessions |
 //! | [`auth`] | Passwords, sessions, session cookie, user management |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
+//! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
 
 pub mod auth;
 pub mod cleanup;
 pub mod config;
+pub mod csrf;
 pub mod db;
 pub mod download;
 pub mod ice;
