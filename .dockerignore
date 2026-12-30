@@ -1,9 +1,18 @@
+# Build context: only what the Dockerfile COPYs is needed.
 target
 .git
+.github
 .gitignore
+.claude
 .env
+.env.*
 storage
 *.db
+*.db-*
 *.sqlite
 node_modules
+e2e
+docs
 dist
+hermes.toml
+*.md

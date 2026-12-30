@@ -13,7 +13,7 @@ use chrono::{Duration, Utc};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
-use crate::models::auth::{LoginResponse, Role, UserInfo};
+use crate::models::auth::{LoginResponse, Role, UserInfo, UserSummary};
 
 // ── Password hashing ──────────────────────────────────────────────────────────
 
@@ -55,11 +55,11 @@ pub async fn seed_admin_if_empty(
     }
 
     let generated;
-    let password = match password {
-        Some(p) => p,
+    let (password, was_generated) = match password {
+        Some(p) => (p, false),
         None => {
-            generated = random_password(16);
-            &generated
+            generated = random_password(20);
+            (generated.as_str(), true)
         }
     };
 
@@ -79,17 +79,16 @@ pub async fn seed_admin_if_empty(
     .execute(pool)
     .await?;
 
-    tracing::warn!(
-        "\n\
-         ╔══════════════════════════════════════════════╗\n\
-         ║     HERMES — FIRST-RUN ADMIN CREDENTIALS    ║\n\
-         ╠══════════════════════════════════════════════╣\n\
-         ║  email   : {email:<39}║\n\
-         ║  password: {password:<39}║\n\
-         ╠══════════════════════════════════════════════╣\n\
-         ║  !! Change this password after first login !!║\n\
-         ╚══════════════════════════════════════════════╝"
-    );
+    if was_generated {
+        // Printed once, only when we invented it: the operator has no other way
+        // to learn it. A password set via ADMIN_PASSWORD is never logged.
+        tracing::warn!(
+            "first-run admin created: email={email} password={password} \
+             (change it under Settings → Account after logging in)"
+        );
+    } else {
+        tracing::info!("first-run admin created: email={email} (password from config)");
+    }
 
     Ok(())
 }
@@ -105,30 +104,100 @@ fn random_password(len: usize) -> String {
 
 // ── Login ─────────────────────────────────────────────────────────────────────
 
-/// Validates credentials and creates a 24-hour session token.
-pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
-    let row = sqlx::query(
-        "SELECT id, email, password_hash, role FROM users WHERE email = ?",
-    )
-    .bind(email)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| anyhow!("invalid credentials"))?;
+/// Session lifetime.
+pub const SESSION_HOURS: i64 = 24;
 
-    let stored_hash: String = row.get("password_hash");
-    if !verify_password(password, &stored_hash) {
-        return Err(anyhow!("invalid credentials"));
+/// Failed logins allowed per e-mail inside [`LOCKOUT_WINDOW`].
+const MAX_FAILURES: u32 = 5;
+const LOCKOUT_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Caps concurrent Argon2 runs so a login flood can't eat every CPU core.
+static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Recent failed attempts, keyed by lower-cased e-mail.
+static FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Hash of a random string: verified against when the e-mail is unknown so
+/// both paths take the same time (no user enumeration by timing).
+static DUMMY_HASH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hash_password(&random_password(24)).expect("dummy hash"));
+
+fn is_locked_out(key: &str) -> bool {
+    let map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(map.get(key), Some((n, since)) if *n >= MAX_FAILURES && since.elapsed() < LOCKOUT_WINDOW)
+}
+
+fn record_failure(key: &str) {
+    let mut map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(key.to_owned()).or_insert((0, std::time::Instant::now()));
+    if entry.1.elapsed() >= LOCKOUT_WINDOW {
+        *entry = (0, std::time::Instant::now());
+    }
+    entry.0 += 1;
+    // Keep the map bounded.
+    if map.len() > 10_000 {
+        map.retain(|_, (_, since)| since.elapsed() < LOCKOUT_WINDOW);
+    }
+}
+
+fn clear_failures(key: &str) {
+    FAILURES.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+}
+
+/// Runs Argon2 verification off the async runtime, bounded by [`HASH_SLOTS`].
+async fn verify_password_bounded(password: String, hash: String) -> bool {
+    let Ok(_permit) = HASH_SLOTS.acquire().await else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        .await
+        .unwrap_or(false)
+}
+
+async fn hash_password_bounded(password: String) -> Result<String> {
+    let _permit = HASH_SLOTS.acquire().await.map_err(|e| anyhow!(e))?;
+    tokio::task::spawn_blocking(move || hash_password(&password)).await?
+}
+
+/// Validates credentials and creates a session token valid for [`SESSION_HOURS`].
+///
+/// Errors with `"invalid credentials"` on a wrong e-mail or password and with
+/// `"too many attempts"` after [`MAX_FAILURES`] failures for the same e-mail.
+pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
+    let key = email.trim().to_lowercase();
+    if is_locked_out(&key) {
+        return Err(anyhow!("too many attempts"));
     }
 
+    let row = sqlx::query("SELECT id, email, password_hash, role FROM users WHERE lower(email) = ?")
+        .bind(&key)
+        .fetch_optional(pool)
+        .await?;
+
+    let stored_hash = row
+        .as_ref()
+        .map(|r| r.get::<String, _>("password_hash"))
+        .unwrap_or_else(|| DUMMY_HASH.clone());
+
+    let ok = verify_password_bounded(password.to_owned(), stored_hash).await;
+    let row = match (ok, row) {
+        (true, Some(row)) => row,
+        _ => {
+            record_failure(&key);
+            return Err(anyhow!("invalid credentials"));
+        }
+    };
+    clear_failures(&key);
+
     let role_str: String = row.get("role");
-    let role = Role::try_from(role_str.as_str()).map_err(|e| anyhow!(e))?;
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
     let user_id: String = row.get("id");
     let email_out: String = row.get("email");
 
-    let token = Uuid::new_v4().to_string();
+    let token = new_token();
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let expires_at = (now + Duration::hours(24)).to_rfc3339();
+    let expires_at = (now + Duration::hours(SESSION_HOURS)).to_rfc3339();
 
     sqlx::query(
         "INSERT INTO user_sessions (token, user_id, created_at, expires_at)
@@ -136,7 +205,7 @@ pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<Log
     )
     .bind(&token)
     .bind(&user_id)
-    .bind(&now_str)
+    .bind(now.to_rfc3339())
     .bind(&expires_at)
     .execute(pool)
     .await?;
@@ -148,6 +217,254 @@ pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<Log
         email: email_out,
         role,
     })
+}
+
+/// 256 random bits, hex-encoded.
+fn new_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Deletes the session `token` (logout). Unknown tokens are ignored.
+pub async fn logout(pool: &SqlitePool, token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM user_sessions WHERE token = ?")
+        .bind(token)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Deletes expired sessions. Returns how many were removed.
+pub async fn purge_expired_user_sessions(pool: &SqlitePool) -> Result<u64> {
+    let now = Utc::now().to_rfc3339();
+    let res = sqlx::query("DELETE FROM user_sessions WHERE expires_at < ?")
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+// ── Session cookie ────────────────────────────────────────────────────────────
+
+/// Name of the HttpOnly cookie that carries the session token.
+pub const SESSION_COOKIE: &str = "hermes_session";
+
+/// `Set-Cookie` value that stores `token`.
+///
+/// `HttpOnly` keeps it away from page scripts; `SameSite=Lax` stops other
+/// sites from sending it with cross-site POSTs (CSRF).
+pub fn session_cookie(token: &str, secure: bool) -> String {
+    let max_age = SESSION_HOURS * 3600;
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+}
+
+/// `Set-Cookie` value that deletes the session cookie.
+pub fn clear_session_cookie(secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
+}
+
+/// Reads the session token from the cookie, or from `Authorization: Bearer`
+/// (for scripts and API clients).
+pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let from_cookie = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == SESSION_COOKIE)
+        .map(|(_, value)| value.to_owned())
+        .filter(|v| !v.is_empty());
+
+    from_cookie.or_else(|| {
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    })
+}
+
+/// Resolves the request's session to a user.
+pub async fn user_from_headers(pool: &SqlitePool, headers: &axum::http::HeaderMap) -> Result<UserInfo> {
+    let token = token_from_headers(headers).ok_or_else(|| anyhow!("not authenticated"))?;
+    validate_session(pool, &token).await
+}
+
+// ── Account management ────────────────────────────────────────────────────────
+
+/// Shortest accepted password.
+pub const MIN_PASSWORD_LEN: usize = 10;
+
+fn check_password_strength(password: &str) -> Result<()> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(anyhow!("password must have at least {MIN_PASSWORD_LEN} characters"));
+    }
+    Ok(())
+}
+
+/// Changes `user_id`'s password after checking `current`, and signs out every
+/// other session of that user (`keep_token` stays valid).
+pub async fn change_password(
+    pool: &SqlitePool,
+    user_id: &str,
+    current: &str,
+    new: &str,
+    keep_token: &str,
+) -> Result<()> {
+    check_password_strength(new)?;
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("user not found"))?;
+
+    if !verify_password_bounded(current.to_owned(), hash).await {
+        return Err(anyhow!("current password is wrong"));
+    }
+
+    set_password(pool, user_id, new).await?;
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token != ?")
+        .bind(user_id)
+        .bind(keep_token)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Admin action: sets a new password and signs the user out everywhere.
+pub async fn reset_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+    check_password_strength(new)?;
+    set_password(pool, user_id, new).await?;
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn set_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+    let hash = hash_password_bounded(new.to_owned()).await?;
+    let res = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+        .bind(&hash)
+        .bind(Utc::now().to_rfc3339())
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(anyhow!("user not found"));
+    }
+    Ok(())
+}
+
+/// Creates a user. E-mails are unique, case-insensitively.
+pub async fn create_user(pool: &SqlitePool, email: &str, password: &str, role: Role) -> Result<UserInfo> {
+    let email = email.trim();
+    if !email.contains('@') || email.len() > 254 {
+        return Err(anyhow!("invalid e-mail"));
+    }
+    check_password_strength(password)?;
+
+    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE lower(email) = lower(?)")
+        .bind(email)
+        .fetch_one(pool)
+        .await?;
+    if exists {
+        return Err(anyhow!("e-mail already registered"));
+    }
+
+    let hash = hash_password_bounded(password.to_owned()).await?;
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, role, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(email)
+    .bind(&hash)
+    .bind(role.as_str())
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(UserInfo { id, email: email.to_owned(), role })
+}
+
+/// Lists every user with storage usage and quota override.
+pub async fn list_users(pool: &SqlitePool) -> Result<Vec<UserSummary>> {
+    let now = Utc::now().to_rfc3339();
+    let rows = sqlx::query(
+        "SELECT u.id, u.email, u.role, u.created_at,
+                (SELECT COALESCE(SUM(size), 0) FROM files f WHERE f.user_id = u.id AND f.expires_at > ?) AS used,
+                c.quota_bytes
+         FROM users u
+         LEFT JOIN user_storage_config c ON c.user_id = u.id
+         ORDER BY u.created_at",
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter()
+        .map(|r| {
+            let role: String = r.get("role");
+            Ok(UserSummary {
+                id: r.get("id"),
+                email: r.get("email"),
+                role: role.parse::<Role>().map_err(|e| anyhow!(e))?,
+                created_at: r.get("created_at"),
+                used_bytes: r.get::<i64, _>("used"),
+                quota_bytes: r.get::<Option<i64>, _>("quota_bytes"),
+            })
+        })
+        .collect()
+}
+
+/// Deletes a user. Refuses to delete `actor_id` itself or the last admin.
+/// The user's files stay until they expire (their `user_id` becomes NULL).
+pub async fn delete_user(pool: &SqlitePool, actor_id: &str, user_id: &str) -> Result<()> {
+    if actor_id == user_id {
+        return Err(anyhow!("you cannot delete your own account"));
+    }
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+    let role = role.ok_or_else(|| anyhow!("user not found"))?;
+    if role == "ADMIN" {
+        let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'ADMIN'")
+            .fetch_one(pool)
+            .await?;
+        if admins <= 1 {
+            return Err(anyhow!("cannot delete the last admin"));
+        }
+    }
+    sqlx::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Sets (or clears, with `None`) a per-user quota override in bytes.
+/// `Some(0)` means unlimited.
+pub async fn set_user_quota(pool: &SqlitePool, user_id: &str, quota_bytes: Option<i64>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO user_storage_config (user_id, quota_bytes) VALUES (?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET quota_bytes = excluded.quota_bytes",
+    )
+    .bind(user_id)
+    .bind(quota_bytes)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 // ── Session validation ────────────────────────────────────────────────────────
@@ -169,7 +486,7 @@ pub async fn validate_session(pool: &SqlitePool, token: &str) -> Result<UserInfo
     .ok_or_else(|| anyhow!("session not found or expired"))?;
 
     let role_str: String = row.get("role");
-    let role = Role::try_from(role_str.as_str()).map_err(|e| anyhow!(e))?;
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
 
     Ok(UserInfo {
         id: row.get("id"),

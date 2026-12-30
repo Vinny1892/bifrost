@@ -12,6 +12,8 @@ fn make_config() -> HermesConfig {
         database: DatabaseConfig::default(),
         admin: AdminConfig::default(),
         storage: StorageAppConfig::default(),
+        turn: Default::default(),
+        storage_defaults_from_env: false,
     }
 }
 
@@ -83,59 +85,58 @@ async fn sync_skips_s3_keys_when_not_configured() {
 }
 
 #[tokio::test]
-async fn sync_writes_s3_keys_when_configured() {
+async fn sync_never_writes_env_s3_settings() {
     let pool = test_pool().await;
     let mut cfg = make_config();
     cfg.storage.s3 = Some(S3StorageConfig {
-        bucket: "my-bucket".to_owned(),
-        region: "us-east-1".to_owned(),
-        endpoint: None,
+        bucket: "env-bucket".to_owned(),
+        region: "auto".to_owned(),
+        endpoint: Some("https://acc.r2.cloudflarestorage.com".to_owned()),
         access_key_id: "AKID".to_owned(),
         secret_access_key: "secret".to_owned(),
     });
     cfg.sync_to_db(&pool).await.unwrap();
-    assert_eq!(
-        config::db_get(&pool, keys::STORAGE_S3_BUCKET).await.as_deref(),
-        Some("my-bucket"),
-    );
-    assert_eq!(
-        config::db_get(&pool, keys::STORAGE_S3_REGION).await.as_deref(),
-        Some("us-east-1"),
-    );
-    // endpoint was None — should not be written
-    assert!(config::db_get(&pool, keys::STORAGE_S3_ENDPOINT).await.is_none());
+
+    for key in keys::INTEGRATION {
+        assert!(config::db_get(&pool, key).await.is_none(), "{key} was written from env");
+    }
 }
 
 #[tokio::test]
-async fn sync_writes_s3_endpoint_when_present() {
+async fn sync_keeps_integration_settings_saved_in_the_ui() {
     let pool = test_pool().await;
+    config::db_set(&pool, keys::STORAGE_S3_SECRET_ACCESS_KEY, "ui-secret").await.unwrap();
+    config::db_set(&pool, keys::TURN_CF_API_TOKEN, "ui-token").await.unwrap();
+
+    make_config().sync_to_db(&pool).await.unwrap();
+
+    assert_eq!(config::db_get(&pool, keys::STORAGE_S3_SECRET_ACCESS_KEY).await.as_deref(), Some("ui-secret"));
+    assert_eq!(config::db_get(&pool, keys::TURN_CF_API_TOKEN).await.as_deref(), Some("ui-token"));
+}
+
+#[tokio::test]
+async fn sync_keeps_storage_defaults_edited_in_the_ui() {
+    let pool = test_pool().await;
+    make_config().sync_to_db(&pool).await.unwrap();
+
+    // Admin sends everything to R2 and raises the quota in Settings.
+    config::db_set(&pool, keys::STORAGE_DEFAULT_LOCAL_RATIO, "0").await.unwrap();
+    config::db_set(&pool, keys::STORAGE_DEFAULT_QUOTA, "5GB").await.unwrap();
+
+    // A restart (hermes.toml values only) must not undo that.
+    make_config().sync_to_db(&pool).await.unwrap();
+    assert_eq!(config::db_get(&pool, keys::STORAGE_DEFAULT_LOCAL_RATIO).await.as_deref(), Some("0"));
+    assert_eq!(config::db_get(&pool, keys::STORAGE_DEFAULT_QUOTA).await.as_deref(), Some("5GB"));
+}
+
+#[tokio::test]
+async fn sync_env_storage_defaults_override_the_ui() {
+    let pool = test_pool().await;
+    make_config().sync_to_db(&pool).await.unwrap();
+    config::db_set(&pool, keys::STORAGE_DEFAULT_QUOTA, "5GB").await.unwrap();
+
     let mut cfg = make_config();
-    cfg.storage.s3 = Some(S3StorageConfig {
-        bucket: "b".to_owned(),
-        region: "r".to_owned(),
-        endpoint: Some("https://minio.example.com".to_owned()),
-        access_key_id: "k".to_owned(),
-        secret_access_key: "s".to_owned(),
-    });
+    cfg.storage_defaults_from_env = true; // STORAGE_DEFAULT_QUOTA set in env
     cfg.sync_to_db(&pool).await.unwrap();
-    assert_eq!(
-        config::db_get(&pool, keys::STORAGE_S3_ENDPOINT).await.as_deref(),
-        Some("https://minio.example.com"),
-    );
-}
-
-#[tokio::test]
-async fn sync_overwrites_previously_edited_db_value() {
-    let pool = test_pool().await;
-    make_config().sync_to_db(&pool).await.unwrap();
-
-    // Simulate frontend editing the quota between boots
-    config::db_set(&pool, keys::STORAGE_DEFAULT_QUOTA, "500MB").await.unwrap();
-
-    // Next boot: sync should overwrite with the TOML/env-resolved value
-    make_config().sync_to_db(&pool).await.unwrap();
-    assert_eq!(
-        config::db_get(&pool, keys::STORAGE_DEFAULT_QUOTA).await.as_deref(),
-        Some("1GB"),
-    );
+    assert_eq!(config::db_get(&pool, keys::STORAGE_DEFAULT_QUOTA).await.as_deref(), Some("1GB"));
 }

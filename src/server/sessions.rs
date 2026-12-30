@@ -49,7 +49,6 @@ pub async fn create_session(
 }
 
 /// Returns an active (non-expired, non-closed) session by ID, or `None`.
-#[allow(dead_code)]
 pub async fn get_active_session(
     db: &SqlitePool,
     session_id: Uuid,
@@ -92,7 +91,6 @@ pub async fn get_active_session(
 }
 
 /// Transitions a session to the `handshaking` state (both peers connected).
-#[allow(dead_code)]
 pub async fn mark_handshaking(db: &SqlitePool, session_id: Uuid) -> Result<(), sqlx::Error> {
     let id_str = session_id.to_string();
     sqlx::query("UPDATE p2p_sessions SET state = 'handshaking' WHERE id = ?")
@@ -105,7 +103,6 @@ pub async fn mark_handshaking(db: &SqlitePool, session_id: Uuid) -> Result<(), s
 /// Marks a session as `closed`.
 ///
 /// The signaling server calls this when either peer disconnects.
-#[allow(dead_code)]
 pub async fn close_session(db: &SqlitePool, session_id: Uuid) -> Result<(), sqlx::Error> {
     let id_str = session_id.to_string();
     sqlx::query("UPDATE p2p_sessions SET state = 'closed' WHERE id = ?")

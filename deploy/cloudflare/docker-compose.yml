@@ -1,32 +1,66 @@
+# Hermes behind a Cloudflare Tunnel (no ports exposed on the host).
+#
+#   cp ../.env.example .env   # fill in BASE_URL, CLOUDFLARE_TUNNEL_TOKEN, ...
+#   docker compose up -d --build
+#
+# Variables listed without a value below are passed through from .env only when
+# set there; unset ones stay unset in the container (an empty S3_BUCKET would
+# otherwise enable a broken S3 backend).
+#
+# ⚠️ Cloudflare limits request bodies to 100 MB on the Free plan (200 MB Pro,
+#    500 MB Business), Tunnel included. Uploads above that fail at Cloudflare
+#    before reaching Hermes, so keep MAX_UPLOAD_SIZE ≤ 100MB on Free, or use
+#    P2P transfer / direct-to-R2 for bigger files.
+
 services:
   hermes:
     build:
       context: ../..
-      dockerfile: deploy/cloudflare/Dockerfile
+      dockerfile: Dockerfile
+      target: runtime
     restart: unless-stopped
     environment:
       HOST: "0.0.0.0"
       PORT: "8080"
-      DATABASE_URL: "sqlite:///var/lib/hermes/hermes.db?mode=rwc"
+      DATABASE_URL: "sqlite:/var/lib/hermes/hermes.db"
+      # Encrypts the whole database (SQLCipher). Required; keep a copy outside the server.
+      HERMES_DB_KEY: "${HERMES_DB_KEY:?set HERMES_DB_KEY in .env (openssl rand -hex 32)}"
       STORAGE_DIR: "/var/lib/hermes/uploads"
-      # BASE_URL must match the public hostname configured in the Cloudflare tunnel,
-      # so WebSocket URLs for P2P signaling are built correctly.
-      BASE_URL: "${BASE_URL:-https://change-me.example.com}"
       RUST_LOG: "${RUST_LOG:-hermes=info}"
+      # Public https URL configured on the tunnel (used to build share links and
+      # the WebSocket URL for P2P signaling).
+      BASE_URL: "${BASE_URL:?set BASE_URL in .env}"
+      # Always behind HTTPS at Cloudflare.
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      MAX_UPLOAD_SIZE: "${MAX_UPLOAD_SIZE:-100MB}"
+      # Optional — passed through only when set in .env:
+      ADMIN_EMAIL:
+      ADMIN_PASSWORD:
+      STORAGE_DEFAULT_QUOTA:
+      STORAGE_DEFAULT_LOCAL_RATIO:
+      S3_BUCKET:
+      S3_REGION:
+      S3_ENDPOINT:
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      CF_TURN_KEY_ID:
+      CF_TURN_API_TOKEN:
     volumes:
       - hermes_data:/var/lib/hermes
-    # Not exposed to host — only reachable by the tunnel container on the internal network.
+    # Healthcheck (GET /healthz) is defined in the image.
+    # Not exposed to the host — only reachable by the tunnel container.
 
   tunnel:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
-    # Obtain the token at: Cloudflare Zero Trust → Networks → Tunnels → Create tunnel
-    # Then set CLOUDFLARE_TUNNEL_TOKEN in a .env file next to this compose file.
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
-    depends_on:
-      - hermes
+    # Token: Cloudflare Zero Trust → Networks → Tunnels → Create tunnel.
+    # Point the tunnel's public hostname at http://hermes:8080.
+    command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_URL: "http://hermes:8080"
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}"
+    depends_on:
+      hermes:
+        condition: service_healthy
 
 volumes:
   hermes_data:

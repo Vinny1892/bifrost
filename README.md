@@ -54,9 +54,11 @@ flowchart TD
 
 ## 🧪 Quick Start
 
+Production: see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
 ```bash
 # Install Dioxus CLI
-cargo install dioxus-cli --version 0.7.0
+cargo install dioxus-cli --version 0.7.10 --locked
 
 # Run in development mode (hot-reload)
 dx serve --platform web
@@ -66,8 +68,10 @@ dx serve --platform web
 
 ## 🗺️ Roadmap
 
+- [x] S3-compatible storage backend (AWS S3, Cloudflare R2, MinIO).
+- [x] Server-enforced authentication (HttpOnly session cookie), user management, quotas.
+- [x] TURN relay for P2P (Cloudflare Realtime TURN or coturn).
 - [ ] **V2**: FIDO2/WebAuthn Authentication.
-- [ ] **V2**: S3-compatible storage backend.
 - [ ] **V3**: Full Client-side encryption (E2EE) for server-side uploads.
 
 ---

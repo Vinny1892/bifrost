@@ -9,13 +9,20 @@ host     = "0.0.0.0"
 port     = 8080
 base_url = "http://localhost:8080"
 log      = "hermes=info"
+# Largest accepted upload ("2GB", "100MB", "unlimited").
+max_upload_size = "2GB"
+# Secure flag on the session cookie. Defaults to true when base_url is https.
+# cookie_secure = true
 
 [database]
 url = "sqlite:hermes.db"
+# The whole database is encrypted (SQLCipher). Set the key with the
+# HERMES_DB_KEY env var (required, >= 32 chars; `openssl rand -hex 32`).
+# Don't put it in this file.
 
 [admin]
 email = "admin@hermes.local"
-# password = ""   # leave empty → a random password is generated on first boot
+# password = ""   # unset → a random password is generated and logged once on first boot
 
 [storage]
 # Default quota for new users.
@@ -31,12 +38,26 @@ default_local_ratio = 100
 [storage.local]
 path = "./storage/uploads"
 
-# ── S3-compatible backend ────────────────────────────────────────────────────
-# Uncomment and fill in to enable the S3 backend.
+# ── S3-compatible backend (AWS S3, Cloudflare R2, MinIO) ─────────────────────
+# Easiest: configure R2 in the app (Settings → Integrations); it is stored in
+# the encrypted database and applied without a restart. Values here or in env
+# vars win and show as read-only in the app.
 #
+# Cloudflare R2:
 # [storage.s3]
-# bucket             = "my-bucket"
-# region             = "us-east-1"
-# endpoint           = "https://s3.amazonaws.com"  # omit for AWS default
-# access_key_id      = ""
-# secret_access_key  = ""
+# bucket   = "hermes"
+# region   = "auto"
+# endpoint = "https://<account_id>.r2.cloudflarestorage.com"
+#
+# To store only on R2, also set default_local_ratio = 0 above.
+
+# ── P2P relay (TURN) ─────────────────────────────────────────────────────────
+# Easiest: Settings → Integrations in the app. Or Cloudflare Realtime TURN via
+# CF_TURN_KEY_ID / CF_TURN_API_TOKEN env vars, or a static coturn server.
+#
+# [turn]
+# cloudflare_key_id    = ""
+# cloudflare_api_token = ""
+# urls       = ["turn:turn.example.com:3478"]
+# username   = ""
+# credential = ""

@@ -1,0 +1,59 @@
+# Hermes standalone: app + nginx + Let's Encrypt (certbot) in one container.
+#
+#   cp ../.env.example .env   # fill in APP_DOMAIN, LETSENCRYPT_EMAIL, ...
+#   docker compose up -d --build
+#
+# Variables listed without a value below are passed through from .env only when
+# set there; unset ones stay unset in the container.
+
+services:
+  hermes:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: standalone
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DATABASE_URL: "sqlite:/var/lib/hermes/hermes.db"
+      # Encrypts the whole database (SQLCipher). Required; keep a copy outside the server.
+      HERMES_DB_KEY: "${HERMES_DB_KEY:?set HERMES_DB_KEY in .env (openssl rand -hex 32)}"
+      STORAGE_DIR: "/var/lib/hermes/uploads"
+      RUST_LOG: "${RUST_LOG:-hermes=info}"
+      # Domain for the certificate; BASE_URL defaults to https://$APP_DOMAIN.
+      APP_DOMAIN: "${APP_DOMAIN:?set APP_DOMAIN in .env}"
+      LETSENCRYPT_EMAIL: "${LETSENCRYPT_EMAIL:?set LETSENCRYPT_EMAIL in .env}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      # Also drives nginx client_max_body_size for /api/upload (+1 MiB headroom),
+      # unless NGINX_CLIENT_MAX_BODY_SIZE is set explicitly.
+      MAX_UPLOAD_SIZE: "${MAX_UPLOAD_SIZE:-2GB}"
+      # Optional — passed through only when set in .env:
+      BASE_URL:
+      ADMIN_EMAIL:
+      ADMIN_PASSWORD:
+      STORAGE_DEFAULT_QUOTA:
+      STORAGE_DEFAULT_LOCAL_RATIO:
+      S3_BUCKET:
+      S3_REGION:
+      S3_ENDPOINT:
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      CF_TURN_KEY_ID:
+      CF_TURN_API_TOKEN:
+      CERTBOT_STAGING:
+      NGINX_CLIENT_MAX_BODY_SIZE:
+      NGINX_API_RATE:
+      NGINX_API_BURST:
+      NGINX_UPLOAD_RATE:
+      NGINX_UPLOAD_BURST:
+    volumes:
+      - hermes_data:/var/lib/hermes
+      - hermes_certs:/etc/letsencrypt
+      - hermes_acme:/var/www/certbot
+
+volumes:
+  hermes_data:
+  hermes_certs:
+  hermes_acme:

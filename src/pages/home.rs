@@ -113,7 +113,7 @@ pub fn Home() -> Element {
                     }
                     span { class: "home-cursor", "_" }
                 }
-                p { class: "tagline", "point-to-point · server-cached · encrypted" }
+                p { class: "tagline", "point-to-point · server-cached · auto-expiring" }
             }
 
             // ── Mode Selector ──────────────────────────────────────────────
@@ -178,7 +178,7 @@ pub fn Home() -> Element {
                             }
                             div { class: "p-5 flex flex-col gap-4",
                                 ShareLinkWidget {
-                                    label: "direct link".to_string(),
+                                    label: "link · recipient must sign in".to_string(),
                                     url: resp.download_url.clone(),
                                 }
                                 hr { class: "h-px bg-[var(--border)] border-none" }
@@ -191,7 +191,7 @@ pub fn Home() -> Element {
                                 }
                                 if let Some(ref url) = *share_url.read() {
                                     ShareLinkWidget {
-                                        label: "expires in 10 min".to_string(),
+                                        label: "expires in 10 min · recipient must sign in".to_string(),
                                         url: url.clone(),
                                     }
                                 }
@@ -325,6 +325,7 @@ fn P2pPanel() -> Element {
 #[component]
 fn WebRtcWidget(session_id: String) -> Element {
     let mut sender_connected = use_signal(|| false);
+    let mut sender_error = use_signal(|| Option::<String>::None);
     let mut file_selected = use_signal(|| false);
     let mut full_receive_url = use_signal(|| "".to_string());
     #[allow(unused_mut)]
@@ -347,18 +348,28 @@ fn WebRtcWidget(session_id: String) -> Element {
     use_effect(move || {
         let sid = session_id.clone();
         spawn(async move {
+            // startP2pSender resolves once the signaling WebSocket is open and
+            // throws if it fails/closes first; report either outcome back.
             let mut ev = eval(&format!(r#"
                 (async () => {{
                     while (typeof window.startP2pSender !== 'function') {{
                         await new Promise(r => setTimeout(r, 50));
                     }}
-                    await window.startP2pSender('{}');
-                    dioxus.send("connected");
+                    try {{
+                        await window.startP2pSender({sid:?});
+                        dioxus.send("connected");
+                    }} catch (e) {{
+                        dioxus.send("error:" + ((e && e.message) || String(e)));
+                    }}
                 }})();
-            "#, sid));
+            "#));
             while let Ok(msg) = ev.recv::<String>().await {
                 if msg == "connected" {
+                    sender_error.set(None);
                     sender_connected.set(true);
+                } else if let Some(err) = msg.strip_prefix("error:") {
+                    sender_connected.set(false);
+                    sender_error.set(Some(err.to_string()));
                 }
             }
         });
@@ -407,14 +418,18 @@ fn WebRtcWidget(session_id: String) -> Element {
                 div { class: "p2p-share-container flex flex-col gap-3 [animation:fade-up_0.3s_ease_both]",
                     div { class: "mt-3",
                         ShareLinkWidget {
-                            label: "share with receiver".to_string(),
+                            label: "share with receiver · must sign in".to_string(),
                             url: full_receive_url_clone,
                         }
                     }
                 }
             }
 
-            if *sender_connected.read() {
+            if let Some(ref err) = *sender_error.read() {
+                p { class: "text-[0.875rem] text-[var(--error)] px-[0.8rem] py-[0.6rem] border-l-2 border-[var(--error)] bg-[var(--error-dim)] rounded-r-[var(--radius)] tracking-[0.02em]",
+                    "Signaling error: {err}. Reload the page to start a new session."
+                }
+            } else if *sender_connected.read() {
                 div { class: "p2p-connected-badge", "signaling connected" }
                 p { class: "p2p-instructions", "Waiting for receiver — once connected, select a file below." }
             } else {
@@ -463,7 +478,7 @@ fn WebRtcWidget(session_id: String) -> Element {
                 }
             }
 
-            div { id: "p2p-status", class: "p2p-status" }
+            div { id: "p2p-status", class: "p2p-status", role: "status", aria_live: "polite" }
             div { id: "p2p-progress", class: "p2p-progress" }
         }
     }

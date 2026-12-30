@@ -13,9 +13,16 @@ pub use local::LocalStorage;
 pub use router::{BackendKind, StorageRouter};
 pub use s3::S3Storage;
 
+use std::pin::Pin;
+
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::Stream;
 use thiserror::Error;
+
+/// A stream of file chunks, used for uploads and downloads so whole files are
+/// never held in memory.
+pub type ByteStream<'a> = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'a>>;
 
 /// Errors that can occur during storage operations.
 #[derive(Debug, Error)]
@@ -28,9 +35,12 @@ pub enum StorageError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The upload exceeded the allowed size; nothing was stored.
+    #[error("file is larger than the allowed {0} bytes")]
+    TooLarge(u64),
+
     /// A backend-specific error not covered by the variants above.
     #[error("storage error: {0}")]
-    #[allow(dead_code)]
     Other(String),
 }
 
@@ -41,12 +51,28 @@ pub enum StorageError {
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
     /// Store `data` under `key`, overwriting any existing object.
+    #[allow(dead_code)]
     async fn put(&self, key: &str, data: Bytes) -> Result<(), StorageError>;
 
     /// Retrieve the object stored under `key`.
+    #[allow(dead_code)]
     ///
     /// Returns [`StorageError::NotFound`] when the key does not exist.
     async fn get(&self, key: &str) -> Result<Bytes, StorageError>;
+
+    /// Store the chunks of `stream` under `key` and return the byte count.
+    ///
+    /// Fails with [`StorageError::TooLarge`] (storing nothing) once more than
+    /// `max_bytes` arrive. A failed or aborted upload leaves no object behind.
+    async fn put_stream(
+        &self,
+        key: &str,
+        stream: ByteStream<'_>,
+        max_bytes: Option<u64>,
+    ) -> Result<u64, StorageError>;
+
+    /// Open the object stored under `key` as a stream, with its size.
+    async fn get_stream(&self, key: &str) -> Result<(ByteStream<'static>, u64), StorageError>;
 
     /// Delete the object stored under `key`.
     ///

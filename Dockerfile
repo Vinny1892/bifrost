@@ -1,59 +1,136 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
+#
+# Hermes — single Dockerfile, one build, three ways to run it.
+#
+#   docker build -t hermes .                          # default target: runtime (app only)
+#   docker build -t hermes-standalone --target standalone .   # app + nginx + certbot
+#
+# The Cloudflare Tunnel stack (deploy/cloudflare) uses the default `runtime` target.
+#
+# The build MUST go through `dx build`: a separate `cargo build` of the server
+# skips the dx asset pipeline and breaks every `asset!()` reference.
 
-# Must match `channel` in rust-toolchain.toml (CI job "versions" enforces it).
-ARG RUST_VERSION=1.100.1
+# Must equal `channel` in rust-toolchain.toml (CI enforces it).
+ARG RUST_VERSION=1.101.0
+ARG DEBIAN_SUITE=bookworm
 
-# ── Builder ──────────────────────────────────────────────────────────────────
-# trixie (glibc 2.41): the official prebuilt `dx` binary needs glibc >= 2.39.
-FROM rust:${RUST_VERSION}-trixie AS builder
+# ── dx CLI (own layer: rebuilt only when the version changes) ────────────────
+FROM rust:${RUST_VERSION}-${DEBIAN_SUITE} AS toolchain
+
+# Must match the `dioxus` version resolved in Cargo.lock.
+ARG DIOXUS_CLI_VERSION=0.7.10
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang pkg-config \
+    && apt-get install -y --no-install-recommends clang libsqlite3-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Pinned dx (version + sha256 live in the script, shared with CI).
-COPY scripts/install-dx.sh /tmp/install-dx.sh
-RUN sh /tmp/install-dx.sh /usr/local/bin
+RUN rustup target add wasm32-unknown-unknown
 
-WORKDIR /app
-COPY rust-toolchain.toml ./
-RUN rustup show active-toolchain && rustup target add wasm32-unknown-unknown
+RUN --mount=type=cache,id=hermes-cargo-registry,target=/usr/local/cargo/registry \
+    cargo install dioxus-cli --version "${DIOXUS_CLI_VERSION}" --locked \
+    && dx --version
 
-COPY Cargo.toml Cargo.lock Dioxus.toml tailwind.css ./
-COPY .cargo ./.cargo
+# ── build ────────────────────────────────────────────────────────────────────
+FROM toolchain AS builder
+
+WORKDIR /src
+
+# Dependency download is cached until Cargo.toml / Cargo.lock change.
+COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,id=hermes-cargo-registry,target=/usr/local/cargo/registry \
+    mkdir -p src tests && echo 'fn main() {}' > src/main.rs && touch src/lib.rs tests/storage.rs tests/sessions.rs \
+    && cargo fetch --locked \
+    && rm -rf src tests
+
+COPY Dioxus.toml tailwind.css ./
 COPY assets ./assets
 COPY migrations ./migrations
 COPY src ./src
+COPY tests ./tests
 
-# One build: dx compiles the fullstack server binary and the WASM client and
-# lays them out as target/dx/hermes/release/web/{server,public/}.
-RUN dx build --platform web --release \
-    && test -x target/dx/hermes/release/web/server \
-    && test -d target/dx/hermes/release/web/public \
-    && mkdir -p /out/var/lib/hermes/uploads \
-    && cp -r target/dx/hermes/release/web /out/app
+# One `dx build` produces the server binary and the WASM/public bundle together.
+# The target dir is a cache mount (incremental rebuilds), so the bundle is copied
+# out to /out inside the same RUN.
+#
+# The bundle lands in target/dx/<crate>/release/web/. dx 0.7.x names the server
+# binary `server`; older versions used the crate name (`hermes`). We accept both
+# and normalise it to /out/app/hermes. dioxus-server looks for `public/` next to
+# the executable, so the whole bundle directory is copied as-is.
+RUN --mount=type=cache,id=hermes-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=hermes-target,target=/src/target \
+    --mount=type=cache,id=hermes-dx-tools,target=/root/.local/share/dioxus \
+    set -eu; \
+    rm -rf target/dx/hermes/release/web; \
+    dx build --platform web --release; \
+    bundle_dir=target/dx/hermes/release/web; \
+    test -d "$bundle_dir/public" || { echo "dx bundle not found at $bundle_dir"; find target/dx -maxdepth 4 -type d; exit 1; }; \
+    mkdir -p /out/app; \
+    cp -a "$bundle_dir"/. /out/app/; \
+    if [ -f /out/app/server ]; then mv /out/app/server /out/app/hermes; fi; \
+    test -x /out/app/hermes || { echo "server binary not found in $bundle_dir"; ls -la "$bundle_dir"; exit 1; }; \
+    ls -la /out/app
 
-# ── Runtime ──────────────────────────────────────────────────────────────────
-# distroless/cc (Debian 13, same glibc as the builder): glibc + libgcc + CA
-# certs, no shell, no package manager. SQLite is bundled by sqlx and TLS goes
-# through rustls, so nothing else is needed.
-FROM gcr.io/distroless/cc-debian13:nonroot
+# ── common runtime base ──────────────────────────────────────────────────────
+FROM debian:${DEBIAN_SUITE}-slim AS runtime-base
 
-# HERMES_CONFIG points at an optional TOML file (mount a ConfigMap/Secret
-# there). If the file is absent, built-in defaults + the env vars below apply.
 ENV HOST=0.0.0.0 \
     PORT=8080 \
-    HERMES_CONFIG=/etc/hermes/hermes.toml \
-    DATABASE_URL=sqlite:/var/lib/hermes/hermes.db?mode=rwc \
+    DATABASE_URL=sqlite:/var/lib/hermes/hermes.db \
     STORAGE_DIR=/var/lib/hermes/uploads \
     RUST_LOG=hermes=info
 
-COPY --from=builder --chown=65532:65532 /out/var/lib/hermes /var/lib/hermes
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl libsqlite3-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# UID/GID fixed at 999 (what `useradd --system` produced in previous images),
+# so existing volumes keep working. Named volumes inherit this ownership on
+# first mount; for bind mounts run `chown -R 999:999 <dir>` on the host.
+RUN groupadd --system --gid 999 hermes \
+    && useradd --system --uid 999 --gid hermes --home-dir /app --shell /usr/sbin/nologin hermes \
+    && mkdir -p /app /var/lib/hermes/uploads \
+    && chown -R hermes:hermes /var/lib/hermes
+
 COPY --from=builder /out/app /app
 
 WORKDIR /app
-USER 65532:65532
+
 VOLUME ["/var/lib/hermes"]
+
+# GET /healthz → 200 "ok" (served by the Rust app itself).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null || exit 1
+
+# ── standalone: app + nginx + certbot under supervisord ──────────────────────
+# Runs as root (nginx binds 80/443, certbot writes /etc/letsencrypt);
+# the Hermes process itself is dropped to the `hermes` user by supervisord.
+FROM runtime-base AS standalone
+
+# The app listens on loopback only; nginx is the public entry point.
+ENV APP_PORT=8080 \
+    HOST=127.0.0.1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends certbot gettext-base nginx supervisor \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/nginx/templates /etc/supervisor/conf.d /var/www/certbot /var/log/supervisor
+
+COPY deploy/standalone/nginx.http.conf.template deploy/standalone/nginx.tls.conf.template /etc/nginx/templates/
+COPY deploy/standalone/supervisord.conf /etc/supervisor/conf.d/hermes.conf
+COPY --chmod=0755 deploy/standalone/docker-entrypoint.sh deploy/standalone/bootstrap-certbot.sh deploy/standalone/certbot-renew.sh /usr/local/bin/
+
+VOLUME ["/var/lib/hermes", "/etc/letsencrypt", "/var/www/certbot"]
+
+EXPOSE 80 443
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/hermes.conf"]
+
+# ── runtime (default target): app only, non-root ─────────────────────────────
+FROM runtime-base AS runtime
+
+USER hermes
+
 EXPOSE 8080
 
-ENTRYPOINT ["/app/server"]
+CMD ["/app/hermes"]

@@ -44,11 +44,13 @@ impl BackendKind {
 // ── StorageRouter ─────────────────────────────────────────────────────────────
 
 /// Routes file operations to the appropriate storage backend.
-#[derive(Clone)]
+///
+/// The S3/R2 backend can be swapped at runtime ([`StorageRouter::set_s3`])
+/// when an admin saves new credentials in Settings → Integrations.
 pub struct StorageRouter {
     config: StorageAppConfig,
     local: Option<Arc<LocalStorage>>,
-    s3: Option<Arc<S3Storage>>,
+    s3: std::sync::RwLock<Option<Arc<S3Storage>>>,
 }
 
 impl StorageRouter {
@@ -61,8 +63,28 @@ impl StorageRouter {
         local: Option<Arc<LocalStorage>>,
         s3: Option<Arc<S3Storage>>,
     ) -> Self {
-        Self { config, local, s3 }
+        Self {
+            config,
+            local,
+            s3: std::sync::RwLock::new(s3),
+        }
     }
+
+    /// Replaces (or removes, with `None`) the S3/R2 backend.
+    pub fn set_s3(&self, s3: Option<Arc<S3Storage>>) {
+        *self.s3.write().unwrap_or_else(|e| e.into_inner()) = s3;
+    }
+
+    /// The current S3/R2 backend, if any.
+    pub fn s3(&self) -> Option<Arc<S3Storage>> {
+        self.s3.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether the local filesystem backend is configured.
+    pub fn has_local(&self) -> bool {
+        self.local.is_some()
+    }
+
 
     /// Decide which backend to use for a new upload and return it together with
     /// the [`BackendKind`] token that must be saved in the database.
@@ -106,7 +128,7 @@ impl StorageRouter {
         }
 
         // Automatic routing based on backend availability and ratio
-        match (self.local.is_some(), self.s3.is_some()) {
+        match (self.local.is_some(), self.s3().is_some()) {
             (true, false) => self
                 .pick_local(db, user_id, &quota, size)
                 .await
@@ -164,10 +186,7 @@ impl StorageRouter {
                 .local
                 .as_ref()
                 .map(|b| b.clone() as Arc<dyn StorageBackend>),
-            BackendKind::S3 => self
-                .s3
-                .as_ref()
-                .map(|b| b.clone() as Arc<dyn StorageBackend>),
+            BackendKind::S3 => self.s3().map(|b| b as Arc<dyn StorageBackend>),
         }
     }
 
@@ -278,8 +297,7 @@ impl StorageRouter {
         size: u64,
     ) -> Result<Arc<dyn StorageBackend>, StorageError> {
         let backend = self
-            .s3
-            .as_ref()
+            .s3()
             .ok_or_else(|| StorageError::Other("S3 backend not configured".to_owned()))?;
 
         if user_id.is_some() {
@@ -290,6 +308,6 @@ impl StorageRouter {
             }
         }
 
-        Ok(backend.clone() as Arc<dyn StorageBackend>)
+        Ok(backend as Arc<dyn StorageBackend>)
     }
 }

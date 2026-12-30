@@ -1,142 +1,163 @@
+# Hermes deployment guide
+
+One `Dockerfile` with named targets builds every deployment. The build runs
+`dx build --platform web --release` (dioxus-cli pinned to 0.7.10, matching
+`Cargo.lock`), so the WASM bundle and its `asset!()` references always match
+the server binary.
+
+| Target | What it is | Used by |
+|---|---|---|
+| `runtime` (default) | Hermes alone on port 8080, non-root (UID/GID 999) | `deploy/cloudflare/` (behind Cloudflare Tunnel), any reverse proxy |
+| `standalone` | Hermes + nginx + certbot (Let's Encrypt) on 80/443 | `deploy/standalone/` (single VPS) |
+
+All state lives in the `/var/lib/hermes` volume: `hermes.db` (SQLite, created
+on first boot, WAL mode) and `uploads/` (local backend). Migrations are
+embedded in the binary and run at startup. `GET /healthz` returns `200 ok`
+when the database answers; the image's `HEALTHCHECK` uses it.
+
 ---
-title: "Hermes: Deployment Guide"
-description: "How to build, deploy, and run Hermes using Docker (Root vs Standalone versions)."
+
+## 1. Configure
+
+Copy `deploy/.env.example` to `.env` next to the compose file you use and fill
+it in. Never commit the real `.env`. The essentials:
+
+| Variable | Why |
+|---|---|
+| `HERMES_DB_KEY` | **Required.** The whole SQLite database is encrypted with it (SQLCipher, AES-256): users, sessions, file metadata and the Cloudflare tokens you save in Settings. Generate once with `openssl rand -hex 32` (at least 32 characters). Keep a copy outside the server: without it the database and its backups cannot be read. Changing it is not supported. |
+| `BASE_URL` | Public `https://` URL. |
+| `COOKIE_SECURE=true` | The session cookie is `HttpOnly; SameSite=Lax`, and with this also `Secure`. Defaults to true when `BASE_URL` is https. |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin, created only when the database has no users. If the password is unset, a random one is generated and printed **once** in the log (`docker logs`). A password you set is never logged. |
+| `MAX_UPLOAD_SIZE` | Per-file cap (default `2GB`; binary units). Behind Cloudflare Free keep `100MB`, Cloudflare's own request limit. |
+
+An existing unencrypted database (from an older version) is encrypted in place
+on the first boot with `HERMES_DB_KEY`.
+
+After the first login, go to **Settings** to change your password, create
+users (only admins can), set per-user quotas and the default quota, and
+connect Cloudflare (next sections).
+
+### Storage on Cloudflare R2: Settings → Integrations
+
+1. In the Cloudflare dashboard, go to **R2 → Create bucket**.
+2. Go to **R2 → Manage API tokens → Create API token**, with *Object Read & Write* on that bucket.
+3. In Hermes, open **Settings → Integrations → Cloudflare R2 storage**. Fill in the account ID (or the full `https://…r2.cloudflarestorage.com` endpoint), the bucket, the access key ID and the secret, then click **Test & save**.
+
+- Hermes writes, reads back and deletes a tiny object before saving, so wrong credentials are refused and never break uploads.
+- Once saved, the R2 backend is active immediately, with no restart.
+- The credentials are stored in the encrypted database. The secret is write-only: it is never shown again. Leave the field empty to keep it when changing other fields.
+- **Send all to R2** makes every new upload go to R2. Otherwise the local/R2 ratio splits each user's quota, and that choice survives restarts.
+- Uploads stream to R2 as multipart with equal 8 MiB parts, which is what R2 requires. Nothing is buffered whole in memory.
+- **Remove** is refused while files are still stored on R2; they expire within 7 days.
+- Optional: an R2 lifecycle rule deleting objects older than 8 days is a safety net in case the hourly cleanup is ever down.
+
+You can also set it through the environment instead (`S3_BUCKET`, `S3_REGION=auto`,
+`S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). Environment values
+win and show as read-only in Settings, and are never written to the database.
+
+### P2P relay: Cloudflare Realtime TURN in Settings → Integrations
+
+Direct WebRTC fails behind symmetric NAT or CGNAT (mobile networks, many
+corporate networks). A TURN relay fixes that.
+
+1. In the dashboard, go to **Realtime → TURN Server → Create**.
+2. In Hermes, open **Settings → Integrations → Cloudflare TURN**. Fill in the key ID and API token, then click **Test & save**.
+
+Hermes asks Cloudflare for credentials before saving, and the relay is active
+immediately.
+
+Peers call `GET /api/ice-config?session=<id>`, and the server generates
+4-hour credentials per request. It answers only to signed-in users and only for
+live P2P sessions, so the credentials are never public.
+
+Alternatives through the environment (read-only in Settings):
+- `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN`;
+- a self-hosted coturn: `TURN_URLS=turn:turn.example.com:3478`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
+
+With none of them, peers use public STUN only.
+
 ---
 
-# 🚀 Hermes Deployment Guide
+## 2. Run
 
-Hermes provides two distinct Docker-based deployment paths depending on your infrastructure needs.
+### Behind Cloudflare Tunnel (recommended)
 
-## 📦 Dockerfile Overview
-
-| Version | Path | Target Use Case | Features |
-| :--- | :--- | :--- | :--- |
-| **Standard** | `Dockerfile` | Cloud (K8s, ECS), Reverse Proxy | Lightweight, single process. |
-| **Standalone** | `deploy/standalone/Dockerfile` | VPS, Bare Metal | Nginx, Certbot (SSL), Supervisord. |
-
----
-
-## 🏗️ 1. Standard Deployment (Root Dockerfile)
-
-This is the recommended approach if you already have a load balancer or reverse proxy (like Traefik, Caddy, or Nginx) handling SSL.
-
-### Build and Run
-```bash
-# Build the image
-docker build -t hermes:latest .
-
-# Run the container
-docker run -d \
-  -p 8080:8080 \
-  -v hermes_data:/var/lib/hermes \
-  -e DATABASE_URL=sqlite:/var/lib/hermes/hermes.db \
-  hermes:latest
+```sh
+cd deploy/cloudflare
+cp ../.env.example .env   # fill in, including CLOUDFLARE_TUNNEL_TOKEN
+docker compose up -d --build
 ```
 
-### Invariants
-- **Base Image**: `debian:bookworm-slim` `(Dockerfile:41)`
-- **User**: Runs as non-root `hermes` user `(Dockerfile:59)`
-- **Ports**: Exposes `8080` `(Dockerfile:62)`
+The tunnel container starts only after Hermes is healthy. Point the tunnel's
+public hostname at `http://hermes:8080`.
+
+### Standalone VPS (nginx + Let's Encrypt)
+
+```sh
+cd deploy/standalone
+cp ../.env.example .env   # APP_DOMAIN, LETSENCRYPT_EMAIL, ...
+docker compose up -d --build
+```
+
+nginx in front of Hermes adds:
+- request-rate limits on `/api/` (server functions, including login) and on `/api/upload`;
+- `client_max_body_size` derived from `MAX_UPLOAD_SIZE`;
+- no request buffering for uploads;
+- long timeouts for `/ws/` and downloads.
+
+### Plain container
+
+```sh
+docker build -t hermes .
+docker run -d -p 8080:8080 -v hermes-data:/var/lib/hermes --env-file .env hermes
+```
+
+Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
 
 ---
 
-## 🛠️ 2. Standalone Deployment (Recommended for VPS)
+## 3. Security model
 
-The Standalone version is "batteries-included". It bundles **Nginx** for performance/caching, **Certbot** for automatic Let's Encrypt SSL, and **Supervisord** to manage both the app and Nginx.
-
-### Features
-- **Auto-SSL**: Automatically requests and renews Let's Encrypt certificates `(deploy/standalone/Dockerfile:70)`.
-- **Nginx Proxy**: Handles static file serving and reverse proxies to the Rust binary `(deploy/standalone/docker-entrypoint.sh:5)`.
-- **Process Management**: Uses `supervisord` to ensure the app stays running `(deploy/standalone/Dockerfile:82)`.
-
-### Environment Variables
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `APP_DOMAIN` | - | Your domain (e.g., `hermes.example.com`). Trigger SSL. |
-| `NGINX_CLIENT_MAX_BODY_SIZE` | `2g` | Maximum upload size allowed by Nginx. |
-| `DATABASE_URL` | `sqlite:/var/lib/hermes/hermes.db` | Path to the SQLite DB. |
-
-### Build and Run
-```bash
-docker build -t hermes-standalone -f deploy/standalone/Dockerfile .
-
-docker run -d \
-  -p 80:80 -p 443:443 \
-  -e APP_DOMAIN=share.mydomain.com \
-  -v hermes_certs:/etc/letsencrypt \
-  -v hermes_data:/var/lib/hermes \
-  hermes-standalone
-```
+- **Uploads, P2P session creation, share-link creation and settings** require a session, and the server checks it on every call. Admin-only calls check the role.
+- **A link alone never grants access.** Every link requires a signed-in user, in all three flows:
+  - `/d/<id>` (download page) and `/f/<id>` (file), until the file expires (7 days);
+  - `/share/<token>`, which downloads the file for 10 minutes without revealing the file ID;
+  - `/receive/<session>` (P2P receiver), plus the signaling WebSocket and `/api/ice-config`.
+- **Recipients need an account.** An admin creates it under Settings → Users. Opening a link while logged out sends the browser to `/login?next=<link>`, and after signing in it returns to the link. Scripts get `401`.
+- **Downloads** are always `application/octet-stream` + `attachment` + `nosniff` + a sandbox CSP, so uploaded HTML/SVG never renders on the Hermes origin.
+- **Login:**
+  - After 5 failures for the same e-mail, that e-mail is locked for 15 minutes.
+  - Argon2 runs at most 4 at a time.
+  - An unknown e-mail takes as long to reject as a wrong password.
+- **Signaling WebSocket:**
+  - Only live sessions are accepted.
+  - Only small JSON signaling messages are relayed: 64 KiB max, 500 per connection, 2-hour lifetime.
+- No CORS: the API is same-origin only.
 
 ---
 
-## 🔄 Deployment Architecture
+## 4. Maintenance
 
-### Standalone Internal Flow
-```mermaid
-flowchart TD
-    Internet(("Internet"))
-    
-    subgraph "Standalone Container"
-        NGINX["Nginx (80/443)"]
-        CB["Certbot"]
-        APP["Hermes Rust App (8080)"]
-        DB[("SQLite")]
-        FS[["Local Storage"]]
-    end
+### Backups
 
-    Internet -- "HTTPS" --> NGINX
-    NGINX -- "Reverse Proxy" --> APP
-    APP --> DB
-    APP --> FS
-    CB -- "Challenges" --> NGINX
-    CB -- "Renews" --> FS
-    
-    %% Node Styles
-    style NGINX fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style CB fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style APP fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style DB fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style FS fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
-    style Internet fill:#2d333b,stroke:#6d5dfc,color:#e6edf3
+```sh
+sh deploy/backup.sh <container-name> ./backups
 ```
 
----
+This runs `hermes backup` inside the container: an online, consistent copy of
+the database, still encrypted with the same `HERMES_DB_KEY`. It also makes a
+tarball of `uploads/` (local files are not encrypted by Hermes). Objects in R2 are not
+included: back up the bucket separately if needed. The header of
+`deploy/backup.sh` explains how to restore.
 
-## 🛠️ Configuration Citations
+### Cleanup
 
-### Persistence
-Both Dockerfiles use a volume at `/var/lib/hermes` to persist the database and uploaded files.
+A background task runs at startup and then hourly. It deletes:
+- expired files, from the storage backend first and from the database only if that worked;
+- expired share links, P2P sessions and login sessions.
 
-> **Code Citation**: `(Dockerfile:61)` and `(deploy/standalone/Dockerfile:78)`
-> ```dockerfile
-> VOLUME ["/var/lib/hermes"]
-> ```
+### Manual TLS renewal (standalone)
 
-### Initialization Logic
-The standalone version uses a custom entrypoint to dynamically generate the Nginx configuration based on whether SSL certificates are present.
-
-> **Code Citation**: `(deploy/standalone/docker-entrypoint.sh:4)`
-> ```bash
-> render_nginx_config() {
->     if [ -f "/etc/letsencrypt/live/${CERTBOT_CERT_NAME}/fullchain.pem" ]; then
->         # Renders TLS template
->     else
->         # Renders HTTP template
->     fi
-> }
-> ```
-
-## 🧹 Maintenance
-
-### Manual SSL Renewal (Standalone)
-Certbot runs in the background, but you can trigger a renewal check:
-```bash
-docker exec <container_id> /usr/local/bin/certbot-renew.sh
-```
-
-### Database Backups
-Since Hermes uses SQLite, you can simply copy the file while the container is running (for small loads) or use the `.backup` command:
-```bash
-docker exec <container_id> sqlite3 /var/lib/hermes/hermes.db ".backup '/var/lib/hermes/backup.db'"
+```sh
+docker compose exec hermes /usr/local/bin/certbot-renew.sh
 ```

@@ -85,6 +85,7 @@ export default async function setup() {
       RUST_LOG: 'hermes=info',
       ADMIN_EMAIL: 'admin@hermes.local',
       ADMIN_PASSWORD: 'e2e-test-pass',
+      HERMES_DB_KEY: 'e2e-only-database-key-0123456789abcdef',
     },
     detached: false,
     stdio: ['ignore', 'inherit', 'inherit'],

@@ -109,7 +109,11 @@ test.describe('P2P WebRTC transfer', () => {
       await senderPage.locator('#p2p-file-input').setInputFiles(FIXTURE_MEDIUM);
 
       // --- Wait for transfer to complete ---
-      await waitForP2pStatus(senderPage, 'File sent successfully', 120_000);
+      // The sender only shows this after the receiver confirms with
+      // `file-received` (files < 50 MB use the in-memory Blob path, so no
+      // save-file picker is involved in headless Chromium).
+      await waitForP2pStatus(senderPage, 'Transfer complete', 120_000);
+      await waitForP2pStatus(receiverPage, 'File received successfully', 30_000);
 
       // Receiver should have a download link injected by webrtc.js
       const downloadLink = receiverPage.locator('#p2p-download a');

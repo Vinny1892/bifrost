@@ -16,11 +16,14 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/vinny1892/hermes
+  # Must match the `dioxus` version in Cargo.lock and ARG DIOXUS_CLI_VERSION in
+  # the Dockerfile (the `versions` job enforces it).
+  DIOXUS_CLI_VERSION: 0.7.10
 
 jobs:
   versions:
     name: Pinned versions are consistent
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -29,25 +32,27 @@ jobs:
           set -eu
           rust_toolchain=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
           rust_docker=$(sed -nE 's/^ARG RUST_VERSION=(.+)$/\1/p' Dockerfile)
-          dx=$(sed -nE 's/^DX_VERSION=(.+)$/\1/p' scripts/install-dx.sh)
+          dx_docker=$(sed -nE 's/^ARG DIOXUS_CLI_VERSION=(.+)$/\1/p' Dockerfile)
+          dx_ci='${{ env.DIOXUS_CLI_VERSION }}'
           dioxus=$(awk '/^name = "dioxus"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
-          echo "rustc (toolchain file): $rust_toolchain"
-          echo "rustc (Dockerfile):     $rust_docker"
-          echo "dioxus (Cargo.lock):    $dioxus"
-          echo "dx (install-dx.sh):     $dx"
+          echo "rustc (rust-toolchain.toml): $rust_toolchain"
+          echo "rustc (Dockerfile):          $rust_docker"
+          echo "dioxus (Cargo.lock):         $dioxus"
+          echo "dx (Dockerfile):             $dx_docker"
+          echo "dx (CI):                     $dx_ci"
           test -n "$rust_toolchain" && test "$rust_toolchain" = "$rust_docker"
-          test -n "$dioxus" && test "$dioxus" = "$dx"
+          test -n "$dioxus" && test "$dioxus" = "$dx_docker" && test "$dioxus" = "$dx_ci"
           {
             echo "| component | version |"
             echo "|---|---|"
             echo "| rustc | $rust_toolchain |"
             echo "| dioxus | $dioxus |"
-            echo "| dx | $dx |"
+            echo "| dx | $dx_docker |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   test:
     name: Unit & integration tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -65,7 +70,7 @@ jobs:
 
   build:
     name: Build Hermes binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -75,8 +80,17 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Install pinned dx CLI
-        run: sh scripts/install-dx.sh "$HOME/.cargo/bin"
+      # Pinned to the dioxus version in Cargo.lock (prebuilt binary via cargo-binstall).
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install dx CLI
+        run: |
+          cargo binstall --no-confirm --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
+          dx --version
+          dx --version | grep -q "^dioxus ${{ env.DIOXUS_CLI_VERSION }}"
 
       - name: Build release bundle (server + WASM frontend)
         run: dx build --platform web --release
@@ -91,7 +105,7 @@ jobs:
   e2e:
     name: Playwright E2E
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright has no browsers for ubuntu-latest (26.04) yet
     steps:
       - uses: actions/checkout@v6
 
@@ -109,7 +123,7 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: e2e/package.json
+          cache-dependency-path: e2e/package-lock.json
 
       - name: Install Node dependencies
         working-directory: e2e
@@ -134,54 +148,71 @@ jobs:
           retention-days: 7
 
   # ── Container image ──────────────────────────────────────────────────────────
-  # Native runners per arch (no QEMU). Builds, smoke-tests the image under the
-  # production limits (0.5 CPU / 256Mi) and fills the GHA layer cache that the
-  # publish job reuses. Never pushes.
-  image:
-    name: Image (${{ matrix.arch }})
+  # Native runners per arch (no QEMU). Builds the `runtime` target (what runs on
+  # K3s), smoke-tests it under the production limits (0.5 CPU / 256Mi) and fills
+  # the per-arch GHA layer cache that the publish job reuses. Never pushes.
+  docker:
+    name: Docker image (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
 
-      - uses: docker/setup-buildx-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
-      - name: Build image
+      - name: Build runtime image (default target)
         uses: docker/build-push-action@v7
         with:
           context: .
+          target: runtime
           platforms: linux/${{ matrix.arch }}
+          build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
+          push: false
           load: true
           tags: hermes:ci
-          cache-from: type=gha,scope=image-${{ matrix.arch }}
-          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
+          cache-to: type=gha,scope=hermes-${{ matrix.arch }},mode=max
 
-      - name: Smoke test (GET /login == 200 under 500m/256Mi)
+      - name: Smoke test (/healthz and /login == 200 under 500m/256Mi, UID 999)
         run: |
           set -eu
           user=$(docker image inspect hermes:ci --format '{{.Config.User}}')
           echo "image user: $user"
           case "$user" in ''|0|root|0:*|root:*) echo "image runs as root" >&2; exit 1;; esac
-          docker run -d --name hermes --cpus 0.5 --memory 256m -p 8080:8080 hermes:ci
-          code=000
-          for _ in $(seq 1 60); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/login || true)
-            [ "$code" = 200 ] && break
-            sleep 1
+          test "$(docker run --rm --entrypoint id hermes:ci -u)" = 999
+          docker volume create hermes_ci_data
+          docker run -d --name hermes-ci --cpus 0.5 --memory 256m -p 8080:8080 \
+            -v hermes_ci_data:/var/lib/hermes \
+            -e BASE_URL=http://localhost:8080 \
+            -e HERMES_DB_KEY=ci-only-database-key-0123456789abcdef \
+            hermes:ci
+          ok=
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/healthz; then
+              echo; echo "healthz OK after ${i} tries"; ok=1; break
+            fi
+            sleep 2
           done
-          # The first boot logs a generated admin password: never print it.
-          docker logs hermes 2>&1 | grep -v -i password || true
+          if [ -z "$ok" ]; then
+            echo "healthz never returned 200"
+            docker ps -a
+            # The first boot logs a generated admin password: never print it.
+            docker logs hermes-ci 2>&1 | grep -v -i password || true
+            exit 1
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/login)
           echo "GET /login -> $code"
           test "$code" = 200
-          docker stats --no-stream --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}' hermes
-          test "$(docker inspect hermes --format '{{.State.Running}}')" = true
+          docker stats --no-stream --format 'mem={{.MemUsage}} cpu={{.CPUPerc}}' hermes-ci
+          test "$(docker inspect hermes-ci --format '{{.State.Running}}')" = true
 
       - name: Image size
         run: |
@@ -190,13 +221,36 @@ jobs:
           echo "linux/${{ matrix.arch }}: ${mib} MiB (uncompressed)"
           echo "| linux/${{ matrix.arch }} | ${mib} MiB (uncompressed) |" >> "$GITHUB_STEP_SUMMARY"
 
-  # ── Publish (tags v* and master only) ───────────────────────────────────────
-  # Rebuilds from the warm GHA cache of the `image` job and pushes each arch
-  # by digest; `manifest` stitches them into one multi-arch tag.
+      - name: Build standalone image (nginx + certbot)
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: standalone
+          platforms: linux/${{ matrix.arch }}
+          build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
+          push: false
+          load: true
+          tags: hermes-standalone:ci
+          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
+
+      - name: Check standalone nginx config renders
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm --entrypoint sh -e APP_DOMAIN= hermes-standalone:ci -c \
+            '/usr/local/bin/docker-entrypoint.sh true && cat /etc/nginx/nginx.conf | grep -E "client_max_body_size|limit_req "'
+
+      - name: Container logs
+        if: always()
+        run: docker logs hermes-ci 2>&1 | grep -v -i password || true
+
+  # ── Publish (tags v* → exact tag, master → :edge) ───────────────────────────
+  # Rebuilds the `runtime` target from the warm per-arch GHA cache and pushes
+  # each arch by digest; `manifest` stitches them into one multi-arch tag.
   publish:
     name: Publish (${{ matrix.arch }})
     if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/master')
-    needs: [versions, test, e2e, image]
+    needs: [versions, test, e2e, docker]
     permissions:
       contents: read
       packages: write
@@ -205,7 +259,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
@@ -231,10 +285,12 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          target: runtime
           platforms: linux/${{ matrix.arch }}
+          build-args: DIOXUS_CLI_VERSION=${{ env.DIOXUS_CLI_VERSION }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-from: type=gha,scope=hermes-${{ matrix.arch }}
 
       - name: Export digest
         run: |
@@ -252,7 +308,7 @@ jobs:
   manifest:
     name: Publish multi-arch manifest
     needs: publish
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write

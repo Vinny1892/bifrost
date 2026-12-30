@@ -1,9 +1,9 @@
 //! Background cleanup task.
 //!
-//! Runs once per hour and removes:
-//! * Expired files from the database **and** the storage backend.
+//! Runs at startup and then once per hour, removing:
+//! * Expired files from the storage backend **and** the database.
 //! * Expired share links.
-//! * Expired P2P sessions.
+//! * Expired P2P sessions and login sessions.
 //!
 //! Start this task once at server startup:
 //!
@@ -11,7 +11,7 @@
 //! # #[tokio::main] async fn main() {
 //! # use std::sync::Arc;
 //! # use hermes::server::{cleanup, config::StorageAppConfig, db, storage::{LocalStorage, StorageRouter}};
-//! let pool = db::init_db().await.unwrap();
+//! let pool = db::init_db("sqlite:hermes.db", "a-database-key-of-at-least-32-chars").await.unwrap();
 //! let local = Arc::new(LocalStorage::new("storage/uploads").await.unwrap());
 //! let router = Arc::new(StorageRouter::new(StorageAppConfig::default(), Some(local), None));
 //! tokio::spawn(cleanup::run(pool.clone(), router.clone()));
@@ -23,15 +23,17 @@ use std::sync::Arc;
 use sqlx::SqlitePool;
 
 use super::{
+    auth::purge_expired_user_sessions,
     sessions::purge_expired_sessions,
     storage::{BackendKind, StorageRouter},
 };
 
 /// Deletes files whose `expires_at` is in the past.
 ///
-/// For each expired record the file is removed from the correct storage backend
-/// (determined by the `backend` column), then the database row is deleted.
-/// Expired share links are cleaned up in the same pass.
+/// For each expired record the object is removed from its storage backend
+/// first; the database row is deleted **only** when that succeeded, so a
+/// backend outage never leaves untracked objects behind (the next run
+/// retries). Expired share links are cleaned up in the same pass.
 ///
 /// Returns the number of file records deleted.
 pub async fn purge_expired_files(
@@ -40,53 +42,47 @@ pub async fn purge_expired_files(
 ) -> anyhow::Result<u64> {
     let now = chrono::Utc::now().to_rfc3339();
 
-    let expired = sqlx::query_as::<_, (String, String)>(
-        "SELECT storage_key, backend FROM files WHERE expires_at < ?",
+    let expired = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT id, storage_key, backend FROM files WHERE expires_at < ?",
     )
     .bind(&now)
     .fetch_all(db)
     .await?;
 
-    let count = expired.len() as u64;
+    let mut removed = 0u64;
+    for (id, key, backend_str) in &expired {
+        let Some(backend) = BackendKind::from_db(backend_str).and_then(|k| router.backend_for(k))
+        else {
+            tracing::warn!("cleanup: keeping {id}: backend '{backend_str}' not configured");
+            continue;
+        };
 
-    for (key, backend_str) in &expired {
-        let kind = BackendKind::from_db(backend_str);
-        let backend = kind.and_then(|k| router.backend_for(k));
-
-        match backend {
-            Some(b) => {
-                if let Err(e) = b.delete(key).await {
-                    tracing::warn!("failed to delete storage key {key}: {e}");
-                }
-            }
-            None => {
-                tracing::warn!(
-                    "skipping delete of key {key}: backend '{backend_str}' not available"
-                );
-            }
+        if let Err(e) = backend.delete(key).await {
+            tracing::warn!("cleanup: failed to delete {key} ({backend_str}), will retry: {e}");
+            continue;
         }
-    }
 
-    sqlx::query("DELETE FROM files WHERE expires_at < ?")
-        .bind(&now)
-        .execute(db)
-        .await?;
+        sqlx::query("DELETE FROM files WHERE id = ?")
+            .bind(id)
+            .execute(db)
+            .await?;
+        removed += 1;
+    }
 
     sqlx::query("DELETE FROM share_links WHERE expires_at < ?")
         .bind(&now)
         .execute(db)
         .await?;
 
-    Ok(count)
+    Ok(removed)
 }
 
-/// Runs the cleanup loop indefinitely, waking every hour.
-///
-/// This function never returns — run it inside `tokio::spawn`.
+/// Runs one cleanup pass right away, then every hour. Never returns — run it
+/// inside `tokio::spawn`.
 pub async fn run(db: SqlitePool, router: Arc<StorageRouter>) {
-    let interval = std::time::Duration::from_secs(3600);
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
-        tokio::time::sleep(interval).await;
+        interval.tick().await;
 
         match purge_expired_files(&db, router.as_ref()).await {
             Ok(n) => tracing::info!("cleanup: removed {n} expired files"),
@@ -94,8 +90,13 @@ pub async fn run(db: SqlitePool, router: Arc<StorageRouter>) {
         }
 
         match purge_expired_sessions(&db).await {
-            Ok(n) => tracing::info!("cleanup: removed {n} expired sessions"),
+            Ok(n) => tracing::info!("cleanup: removed {n} expired P2P sessions"),
             Err(e) => tracing::error!("cleanup: session purge failed: {e}"),
+        }
+
+        match purge_expired_user_sessions(&db).await {
+            Ok(n) => tracing::info!("cleanup: removed {n} expired login sessions"),
+            Err(e) => tracing::error!("cleanup: login session purge failed: {e}"),
         }
     }
 }

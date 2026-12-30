@@ -7,8 +7,9 @@ test.describe('Authentication', () => {
   test('unauthenticated visit to / redirects to /login', async ({ page }) => {
     // Ensure no token is present
     await page.goto('/login');
+    await page.context().clearCookies();
     await page.evaluate(() => {
-      localStorage.removeItem('hermes-token');
+      localStorage.removeItem('hermes-auth');
       localStorage.removeItem('hermes-role');
     });
 
@@ -18,13 +19,15 @@ test.describe('Authentication', () => {
 
   test('unauthenticated visit to protected route redirects to /login', async ({ page }) => {
     await page.goto('/login');
+    await page.context().clearCookies();
     await page.evaluate(() => {
-      localStorage.removeItem('hermes-token');
+      localStorage.removeItem('hermes-auth');
       localStorage.removeItem('hermes-role');
     });
 
     await page.goto('/settings');
-    await page.waitForURL('**/login', { timeout: 10_000 });
+    // Protected pages send you to /login?next=<page> so you come back after login.
+    await page.waitForURL(/\/login\?next=\/settings$/, { timeout: 10_000 });
   });
 
   test('successful login redirects to home and renders app', async ({ page }) => {
@@ -92,10 +95,21 @@ test.describe('Authentication', () => {
 
     await logout(page);
 
-    const token = await page.evaluate(() => localStorage.getItem('hermes-token'));
+    const hint = await page.evaluate(() => localStorage.getItem('hermes-auth'));
     const role = await page.evaluate(() => localStorage.getItem('hermes-role'));
-    expect(token).toBeNull();
+    expect(hint).toBeNull();
     expect(role).toBeNull();
+    const cookies = await page.context().cookies();
+    expect(cookies.find((c) => c.name === 'hermes_session')).toBeUndefined();
+  });
+
+  test('session lives in an HttpOnly cookie, never in localStorage', async ({ page }) => {
+    await loginViaUi(page);
+    const cookie = (await page.context().cookies()).find((c) => c.name === 'hermes_session');
+    expect(cookie?.httpOnly).toBe(true);
+    expect(cookie?.sameSite).toBe('Lax');
+    const stored = await page.evaluate(() => JSON.stringify(localStorage));
+    expect(stored).not.toContain(cookie!.value);
   });
 
   test('after logout, navigating to / redirects to /login', async ({ page }) => {

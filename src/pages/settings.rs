@@ -1,16 +1,23 @@
-//! Server configuration page (ADMIN only).
+//! Account and server settings.
 //!
-//! Storage defaults are editable at runtime (take effect immediately).
-//! All other settings are read-only here — they must be changed via
-//! `hermes.toml` or environment variables and require a server restart.
+//! * Every signed-in user: change own password.
+//! * Admins: manage users (create, delete, reset password, quota) and the
+//!   runtime storage defaults. Other server settings are read-only here —
+//!   they come from `hermes.toml` / environment variables. Credentials are
+//!   never shown or stored in the database.
+//!
+//! The server enforces all of this; hiding sections is only UX.
 
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
-use crate::api::{get_app_config, set_app_config};
-#[allow(unused_imports)]
-use crate::app::Route;
+use crate::api::{
+    change_password, clear_r2, clear_turn, create_user, delete_user, get_app_config,
+    get_integrations, get_session_user, list_users, reset_user_password, save_r2, save_turn,
+    set_app_config, set_user_quota,
+};
+use crate::models::{IntegrationSource, Role};
 
 // Config key constants (mirrors server::config::keys — duplicated here to
 // avoid importing server-only code into the WASM build)
@@ -20,11 +27,6 @@ mod keys {
     pub const SERVER_BASE_URL: &str = "server.base_url";
     pub const SERVER_LOG: &str = "server.log";
     pub const STORAGE_LOCAL_PATH: &str = "storage.local.path";
-    pub const STORAGE_S3_BUCKET: &str = "storage.s3.bucket";
-    pub const STORAGE_S3_REGION: &str = "storage.s3.region";
-    pub const STORAGE_S3_ENDPOINT: &str = "storage.s3.endpoint";
-    pub const STORAGE_S3_ACCESS_KEY_ID: &str = "storage.s3.access_key_id";
-    pub const STORAGE_S3_SECRET_ACCESS_KEY: &str = "storage.s3.secret_access_key";
 }
 
 // ── Quota helpers (client-side, no server deps) ───────────────────────────────
@@ -166,11 +168,6 @@ fn field_meta(key: &str) -> FieldMeta {
             secret: false,
             suffix: "",
         },
-        keys::STORAGE_S3_BUCKET => FieldMeta { label: "Bucket", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_REGION => FieldMeta { label: "Region", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_ENDPOINT => FieldMeta { label: "Endpoint", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_ACCESS_KEY_ID => FieldMeta { label: "Access key ID", hint: "", secret: false, suffix: "" },
-        keys::STORAGE_S3_SECRET_ACCESS_KEY => FieldMeta { label: "Secret access key", hint: "", secret: true, suffix: "" },
         _ => FieldMeta { label: "unknown", hint: "", secret: false, suffix: "" },
     }
 }
@@ -200,37 +197,490 @@ const SECTIONS: &[Section] = &[
         keys: &[keys::STORAGE_LOCAL_PATH],
         editable: false,
     },
-    Section {
-        title: "S3 Backend",
-        keys: &[
-            keys::STORAGE_S3_BUCKET,
-            keys::STORAGE_S3_REGION,
-            keys::STORAGE_S3_ENDPOINT,
-            keys::STORAGE_S3_ACCESS_KEY_ID,
-            keys::STORAGE_S3_SECRET_ACCESS_KEY,
-        ],
-        editable: false,
-    },
 ];
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
 #[component]
 pub fn Settings() -> Element {
-    let _nav = use_navigator();
+    let me = use_resource(get_session_user);
+    let is_admin = matches!(me.read().as_ref(), Some(Ok(u)) if u.role == Role::Admin);
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let role = web_sys::window()
-            .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item("hermes-role").ok().flatten())
-            .unwrap_or_default();
-        if role != "ADMIN" {
-            _nav.push(Route::Home {});
-            return rsx! { div {} };
+    rsx! {
+        div { class: "page-wrapper",
+            div { class: "max-w-2xl mx-auto px-4 py-10 flex flex-col gap-8",
+                div { class: "flex flex-col gap-1",
+                    div { class: "flex items-center gap-[0.55rem] mb-1",
+                        span { class: "w-[6px] h-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)] shrink-0" }
+                        span { class: "text-[0.7rem] tracking-[0.2em] uppercase text-[var(--text-muted)]",
+                            if is_admin { "ADMIN PANEL" } else { "ACCOUNT" }
+                        }
+                    }
+                    h1 { class: "text-[1.4rem] font-medium tracking-[0.08em] text-[var(--text-bright)]",
+                        if is_admin { "SETTINGS" } else { "YOUR ACCOUNT" }
+                    }
+                    if let Some(Ok(u)) = me.read().as_ref() {
+                        span { class: "text-[0.8rem] text-[var(--text-muted)]", "{u.email}" }
+                    }
+                }
+
+                AccountSection {}
+
+                if is_admin {
+                    UsersSection {}
+                    IntegrationsSection {}
+                    ServerConfigSections {}
+                }
+            }
         }
     }
+}
 
+// ── Shared bits ───────────────────────────────────────────────────────────────
+
+const CARD: &str = "bg-[var(--surface)] border border-[var(--border)] rounded-lg p-6 flex flex-col gap-5 hover:border-[var(--border-lit)] transition-colors";
+const H2: &str = "text-[0.82rem] font-medium tracking-[0.18em] uppercase text-[var(--text-bright)]";
+const INPUT: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
+const BTN: &str = "bg-[var(--accent-dim)] border border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50";
+const BTN_DANGER: &str = "border border-[var(--error)] text-[var(--error)] text-[0.68rem] tracking-[0.12em] uppercase px-3 py-[0.3rem] rounded cursor-pointer hover:bg-[var(--error-dim)] transition-all";
+const LABEL: &str = "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--text-muted)]";
+
+/// Strips the transport prefixes from a server-function error.
+fn clean_err(e: impl std::fmt::Display) -> String {
+    let raw = e.to_string();
+    raw.strip_prefix("error running server function: ")
+        .or_else(|| raw.strip_prefix("ServerFnError: "))
+        .unwrap_or(&raw)
+        .trim_end_matches(" (details: None)")
+        .to_owned()
+}
+
+#[component]
+fn Status(state: Option<Result<String, String>>) -> Element {
+    rsx! {
+        div { class: "text-[0.75rem]", role: "status",
+            match state {
+                Some(Ok(msg)) => rsx! { span { class: "text-[var(--accent)]", "✓ {msg}" } },
+                Some(Err(msg)) => rsx! { span { class: "text-[var(--error)]", "{msg}" } },
+                None => rsx! { span {} },
+            }
+        }
+    }
+}
+
+// ── Account: change own password ──────────────────────────────────────────────
+
+#[component]
+fn AccountSection() -> Element {
+    let mut current = use_signal(String::new);
+    let mut new = use_signal(String::new);
+    let mut confirm = use_signal(String::new);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    let submit = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (c, n, k) = (current.read().clone(), new.read().clone(), confirm.read().clone());
+        if n != k {
+            state.set(Some(Err("new passwords do not match".into())));
+            return;
+        }
+        spawn(async move {
+            match change_password(c, n).await {
+                Ok(()) => {
+                    current.set(String::new());
+                    new.set(String::new());
+                    confirm.set(String::new());
+                    state.set(Some(Ok("Password changed — other sessions were signed out".into())));
+                }
+                Err(e) => state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    rsx! {
+        form { class: CARD, onsubmit: submit,
+            h2 { class: H2, "Change password" }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-current", "Current password" }
+                input { id: "pw-current", class: INPUT, r#type: "password", autocomplete: "current-password",
+                    value: "{current}", oninput: move |e| current.set(e.value()) }
+            }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-new", "New password (min. 10 characters)" }
+                input { id: "pw-new", class: INPUT, r#type: "password", autocomplete: "new-password",
+                    value: "{new}", oninput: move |e| new.set(e.value()) }
+            }
+            div { class: "flex flex-col gap-[0.45rem]",
+                label { class: LABEL, r#for: "pw-confirm", "Confirm new password" }
+                input { id: "pw-confirm", class: INPUT, r#type: "password", autocomplete: "new-password",
+                    value: "{confirm}", oninput: move |e| confirm.set(e.value()) }
+            }
+            div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
+                Status { state: state.read().clone() }
+                button { class: BTN, r#type: "submit", "Change password" }
+            }
+        }
+    }
+}
+
+// ── Users (admin) ─────────────────────────────────────────────────────────────
+
+#[component]
+fn UsersSection() -> Element {
+    let mut users = use_resource(list_users);
+    let mut email = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut admin = use_signal(|| false);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    let create = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (e, p, a) = (email.read().clone(), password.read().clone(), *admin.read());
+        spawn(async move {
+            match create_user(e, p, a).await {
+                Ok(u) => {
+                    email.set(String::new());
+                    password.set(String::new());
+                    admin.set(false);
+                    state.set(Some(Ok(format!("Created {}", u.email))));
+                    users.restart();
+                }
+                Err(e) => state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: CARD,
+            h2 { class: H2, "Users" }
+
+            match users.read().as_ref() {
+                None => rsx! { span { class: "text-[0.8rem] text-[var(--text-muted)]", "Loading users…" } },
+                Some(Err(e)) => rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{clean_err(e)}" } },
+                Some(Ok(list)) => rsx! {
+                    div { class: "flex flex-col divide-y divide-[var(--border)]",
+                        for u in list.clone() {
+                            UserRow { key: "{u.id}", user: u, on_change: move |msg: Result<String, String>| {
+                                state.set(Some(msg));
+                                users.restart();
+                            } }
+                        }
+                    }
+                },
+            }
+
+            form { class: "flex flex-col gap-3 pt-4 border-t border-[var(--border)]", onsubmit: create,
+                span { class: LABEL, "Add user" }
+                input { class: INPUT, r#type: "email", placeholder: "email", autocomplete: "off",
+                    value: "{email}", oninput: move |e| email.set(e.value()) }
+                input { class: INPUT, r#type: "password", placeholder: "initial password (min. 10)", autocomplete: "new-password",
+                    value: "{password}", oninput: move |e| password.set(e.value()) }
+                label { class: "flex items-center gap-2 text-[0.8rem] text-[var(--text-muted)]",
+                    input { r#type: "checkbox", checked: *admin.read(), onchange: move |e| admin.set(e.checked()) }
+                    "Administrator"
+                }
+                div { class: "flex items-center justify-between",
+                    Status { state: state.read().clone() }
+                    button { class: BTN, r#type: "submit", "Create user" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn UserRow(user: crate::models::UserSummary, on_change: EventHandler<Result<String, String>>) -> Element {
+    let mut new_pw = use_signal(String::new);
+    let mut quota = use_signal(|| match user.quota_bytes {
+        None => String::new(),
+        Some(0) => "unlimited".to_owned(),
+        Some(b) => format_bytes(b as u64).replace(' ', ""),
+    });
+    let id = user.id.clone();
+    let used = format_bytes(user.used_bytes.max(0) as u64);
+    let role = user.role.as_str();
+
+    let id_del = id.clone();
+    let email_del = user.email.clone();
+    let id_pw = id.clone();
+    let id_q = id.clone();
+
+    rsx! {
+        div { class: "flex flex-col gap-2 py-3",
+            div { class: "flex items-center justify-between gap-3",
+                div { class: "flex flex-col",
+                    span { class: "text-[0.85rem] text-[var(--text-bright)]", "{user.email}" }
+                    span { class: "text-[0.7rem] text-[var(--text-muted)]", "{role} · using {used}" }
+                }
+                button { class: BTN_DANGER, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_del.clone();
+                        let email = email_del.clone();
+                        spawn(async move {
+                            on_change.call(delete_user(id).await.map(|_| format!("Deleted {email}")).map_err(clean_err));
+                        });
+                    },
+                    "Delete"
+                }
+            }
+            div { class: "flex gap-2",
+                input { class: INPUT, r#type: "password", placeholder: "new password", autocomplete: "new-password",
+                    value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
+                button { class: BTN, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_pw.clone();
+                        let pw = new_pw.read().clone();
+                        spawn(async move {
+                            let res = reset_user_password(id, pw).await;
+                            if res.is_ok() { new_pw.set(String::new()); }
+                            on_change.call(res.map(|_| "Password reset".to_owned()).map_err(clean_err));
+                        });
+                    },
+                    "Reset"
+                }
+            }
+            div { class: "flex gap-2",
+                input { class: INPUT, placeholder: "quota (empty = default, e.g. 5GB, unlimited)",
+                    value: "{quota}", oninput: move |e| quota.set(e.value()) }
+                button { class: BTN, r#type: "button",
+                    onclick: move |_| {
+                        let id = id_q.clone();
+                        let q = quota.read().clone();
+                        spawn(async move {
+                            on_change.call(set_user_quota(id, q).await.map(|_| "Quota saved".to_owned()).map_err(clean_err));
+                        });
+                    },
+                    "Set quota"
+                }
+            }
+        }
+    }
+}
+
+// ── Integrations (admin): Cloudflare R2 + TURN ────────────────────────────────
+
+fn source_badge(source: IntegrationSource) -> &'static str {
+    match source {
+        IntegrationSource::Environment => "set by environment (read only)",
+        IntegrationSource::Settings => "configured",
+        IntegrationSource::None => "not configured",
+    }
+}
+
+#[component]
+fn IntegrationsSection() -> Element {
+    let mut status = use_resource(get_integrations);
+
+    // R2 form
+    let mut account = use_signal(String::new);
+    let mut bucket = use_signal(String::new);
+    let mut access_key = use_signal(String::new);
+    let mut secret = use_signal(String::new);
+    let mut r2_state = use_signal(|| Option::<Result<String, String>>::None);
+    let mut r2_busy = use_signal(|| false);
+
+    // TURN form
+    let mut turn_key = use_signal(String::new);
+    let mut turn_token = use_signal(String::new);
+    let mut turn_state = use_signal(|| Option::<Result<String, String>>::None);
+    let mut turn_busy = use_signal(|| false);
+
+    // Pre-fill the non-secret fields from what is saved.
+    use_effect(move || {
+        if let Some(Ok(st)) = status.read().as_ref() {
+            if st.r2.source == IntegrationSource::Settings {
+                account.set(st.r2.endpoint.clone());
+                bucket.set(st.r2.bucket.clone());
+            }
+            if st.turn.source == IntegrationSource::Settings {
+                turn_key.set(st.turn.key_id.clone());
+            }
+        }
+    });
+
+    let on_save_r2 = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (a, b, k, s) = (account.read().clone(), bucket.read().clone(), access_key.read().clone(), secret.read().clone());
+        r2_busy.set(true);
+        r2_state.set(None);
+        spawn(async move {
+            match save_r2(a, b, k, s).await {
+                Ok(()) => {
+                    secret.set(String::new());
+                    access_key.set(String::new());
+                    r2_state.set(Some(Ok("Connection tested and saved — active now".into())));
+                    status.restart();
+                }
+                Err(e) => r2_state.set(Some(Err(clean_err(e)))),
+            }
+            r2_busy.set(false);
+        });
+    };
+
+    let on_all_to_r2 = move |_| {
+        spawn(async move {
+            match set_app_config("storage.default_local_ratio".into(), "0".into()).await {
+                Ok(()) => {
+                    r2_state.set(Some(Ok("New uploads now go to R2".into())));
+                    status.restart();
+                }
+                Err(e) => r2_state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    let on_clear_r2 = move |_| {
+        spawn(async move {
+            match clear_r2().await {
+                Ok(()) => {
+                    r2_state.set(Some(Ok("R2 credentials removed".into())));
+                    account.set(String::new());
+                    bucket.set(String::new());
+                    status.restart();
+                }
+                Err(e) => r2_state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    let on_save_turn = move |evt: Event<FormData>| {
+        evt.prevent_default();
+        let (k, t) = (turn_key.read().clone(), turn_token.read().clone());
+        turn_busy.set(true);
+        turn_state.set(None);
+        spawn(async move {
+            match save_turn(k, t).await {
+                Ok(()) => {
+                    turn_token.set(String::new());
+                    turn_state.set(Some(Ok("Credentials accepted by Cloudflare and saved".into())));
+                    status.restart();
+                }
+                Err(e) => turn_state.set(Some(Err(clean_err(e)))),
+            }
+            turn_busy.set(false);
+        });
+    };
+
+    let on_clear_turn = move |_| {
+        spawn(async move {
+            match clear_turn().await {
+                Ok(()) => {
+                    turn_key.set(String::new());
+                    turn_state.set(Some(Ok("TURN credentials removed".into())));
+                    status.restart();
+                }
+                Err(e) => turn_state.set(Some(Err(clean_err(e)))),
+            }
+        });
+    };
+
+    let st = status.read().clone();
+    let Some(st) = st else {
+        return rsx! { span { class: "text-[0.8rem] text-[var(--text-muted)]", "Loading integrations…" } };
+    };
+    let st = match st {
+        Ok(st) => st,
+        Err(e) => {
+            let msg = clean_err(e);
+            return rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{msg}" } };
+        }
+    };
+
+    let r2_env = st.r2.source == IntegrationSource::Environment;
+    let r2_saved = st.r2.source == IntegrationSource::Settings;
+    let turn_env = st.turn.source == IntegrationSource::Environment;
+    let turn_saved = st.turn.source == IntegrationSource::Settings;
+    let r2_badge = source_badge(st.r2.source);
+    let turn_badge = source_badge(st.turn.source);
+    let on_r2 = format_bytes(st.r2.bytes_on_r2.max(0) as u64);
+    let files_on_r2 = st.r2.files_on_r2;
+    let all_to_r2 = st.r2.local_ratio == 0;
+    let secret_placeholder = if r2_saved { "secret access key (leave empty to keep)" } else { "secret access key" };
+    let token_placeholder = if turn_saved { "API token (leave empty to keep)" } else { "API token" };
+
+    rsx! {
+        // ── R2 ──
+        form { class: CARD, onsubmit: on_save_r2,
+            div { class: "flex items-center justify-between",
+                h2 { class: H2, "Cloudflare R2 storage" }
+                span { class: "text-[0.7rem] text-[var(--text-muted)]", "{r2_badge}" }
+            }
+            p { class: "text-[0.75rem] text-[var(--text-muted)]",
+                "R2 → Manage API tokens → token with Object Read & Write on the bucket. "
+                "Credentials are tested before saving and stored in the encrypted database; the secret is never shown again."
+            }
+            if r2_env {
+                p { class: "text-[0.8rem] text-[var(--text)]", "Bucket {st.r2.bucket} at {st.r2.endpoint} (key {st.r2.access_key_hint})" }
+            } else {
+                if r2_saved {
+                    p { class: "text-[0.8rem] text-[var(--text)]", "Active: bucket {st.r2.bucket}, key {st.r2.access_key_hint} · {files_on_r2} file(s), {on_r2} stored" }
+                }
+                input { class: INPUT, placeholder: "account ID or https:// endpoint", value: "{account}", oninput: move |e| account.set(e.value()) }
+                input { class: INPUT, placeholder: "bucket", value: "{bucket}", oninput: move |e| bucket.set(e.value()) }
+                input { class: INPUT, placeholder: "access key ID", autocomplete: "off", value: "{access_key}", oninput: move |e| access_key.set(e.value()) }
+                input { class: INPUT, r#type: "password", placeholder: secret_placeholder, autocomplete: "new-password", value: "{secret}", oninput: move |e| secret.set(e.value()) }
+            }
+            if r2_env || r2_saved {
+                if all_to_r2 {
+                    p { class: "text-[0.75rem] text-[var(--accent)]", "All new uploads go to R2." }
+                } else {
+                    div { class: "flex items-center justify-between gap-3",
+                        p { class: "text-[0.75rem] text-[var(--text-muted)]", "New uploads still go to local disk ({st.r2.local_ratio}% of each quota)." }
+                        button { class: BTN, r#type: "button", onclick: on_all_to_r2, "Send all to R2" }
+                    }
+                }
+            }
+            div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
+                Status { state: r2_state.read().clone() }
+                if !r2_env {
+                    div { class: "flex gap-2",
+                        if r2_saved {
+                            button { class: BTN_DANGER, r#type: "button", onclick: on_clear_r2, "Remove" }
+                        }
+                        button { class: BTN, r#type: "submit", disabled: *r2_busy.read(),
+                            if *r2_busy.read() { "Testing…" } else { "Test & save" }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── TURN ──
+        form { class: CARD, onsubmit: on_save_turn,
+            div { class: "flex items-center justify-between",
+                h2 { class: H2, "Cloudflare TURN (P2P relay)" }
+                span { class: "text-[0.7rem] text-[var(--text-muted)]", "{turn_badge}" }
+            }
+            p { class: "text-[0.75rem] text-[var(--text-muted)]",
+                "Realtime → TURN Server → create a key. Without it, P2P fails on mobile networks and strict corporate NATs."
+            }
+            if turn_env {
+                p { class: "text-[0.8rem] text-[var(--text)]", "Key {st.turn.key_id}" }
+            } else {
+                input { class: INPUT, placeholder: "TURN key ID", autocomplete: "off", value: "{turn_key}", oninput: move |e| turn_key.set(e.value()) }
+                input { class: INPUT, r#type: "password", placeholder: token_placeholder, autocomplete: "new-password", value: "{turn_token}", oninput: move |e| turn_token.set(e.value()) }
+            }
+            div { class: "flex items-center justify-between pt-4 border-t border-[var(--border)]",
+                Status { state: turn_state.read().clone() }
+                if !turn_env {
+                    div { class: "flex gap-2",
+                        if turn_saved {
+                            button { class: BTN_DANGER, r#type: "button", onclick: on_clear_turn, "Remove" }
+                        }
+                        button { class: BTN, r#type: "submit", disabled: *turn_busy.read(),
+                            if *turn_busy.read() { "Testing…" } else { "Test & save" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Server config (admin) ─────────────────────────────────────────────────────
+
+#[component]
+fn ServerConfigSections() -> Element {
     let config_res = use_resource(get_app_config);
     let mut edits: Signal<HashMap<String, String>> = use_signal(HashMap::new);
 
@@ -249,62 +699,36 @@ pub fn Settings() -> Element {
         use_signal(HashMap::new);
 
     rsx! {
-        div { class: "page-wrapper",
-            div { class: "max-w-2xl mx-auto px-4 py-10 flex flex-col gap-8",
-
-                // Header
-                div { class: "flex flex-col gap-1",
-                    div { class: "flex items-center gap-[0.55rem] mb-1",
-                        span { class: "w-[6px] h-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)] shrink-0" }
-                        span { class: "text-[0.7rem] tracking-[0.2em] uppercase text-[var(--text-muted)]",
-                            "ADMIN PANEL"
-                        }
-                    }
-                    h1 { class: "text-[1.4rem] font-medium tracking-[0.08em] text-[var(--text-bright)]",
-                        "SERVER CONFIGURATION"
-                    }
+        match config_res.read().as_ref() {
+            None => rsx! {
+                div { class: "flex items-center gap-3 text-[var(--text-muted)] text-[0.8rem]",
+                    span { class: "login-spinner" }
+                    "Loading configuration…"
                 }
-
-                match config_res.read().as_ref() {
-                    None => rsx! {
-                        div { class: "flex items-center gap-3 text-[var(--text-muted)] text-[0.8rem]",
-                            span { class: "login-spinner" }
-                            "Loading configuration…"
-                        }
-                    },
-                    Some(Err(e)) => rsx! {
-                        div { class: "login-error",
-                            svg {
-                                view_box: "0 0 16 16", fill: "none", stroke: "currentColor",
-                                stroke_width: "1.5", style: "width:15px;height:15px;flex-shrink:0",
-                                circle { cx: "8", cy: "8", r: "7" }
-                                path { d: "M8 5v3M8 10.5v.5" }
+            },
+            Some(Err(e)) => rsx! {
+                div { class: "login-error", span { "Failed to load config: {clean_err(e)}" } }
+            },
+            Some(Ok(_)) => rsx! {
+                for section in SECTIONS {
+                    if section.keys.iter().any(|k| edits.read().contains_key(*k)) {
+                        if section.editable {
+                            EditableSection {
+                                title: section.title,
+                                section_keys: section.keys,
+                                edits,
+                                save_state,
                             }
-                            span { "Failed to load config: {e}" }
-                        }
-                    },
-                    Some(Ok(_)) => rsx! {
-                        for section in SECTIONS {
-                            if section.keys.iter().any(|k| edits.read().contains_key(*k)) {
-                                if section.editable {
-                                    EditableSection {
-                                        title: section.title,
-                                        section_keys: section.keys,
-                                        edits,
-                                        save_state,
-                                    }
-                                } else {
-                                    ReadonlySection {
-                                        title: section.title,
-                                        section_keys: section.keys,
-                                        edits,
-                                    }
-                                }
+                        } else {
+                            ReadonlySection {
+                                title: section.title,
+                                section_keys: section.keys,
+                                edits,
                             }
                         }
-                    },
+                    }
                 }
-            }
+            },
         }
     }
 }

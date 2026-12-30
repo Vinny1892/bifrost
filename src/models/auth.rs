@@ -20,10 +20,10 @@ impl Role {
     }
 }
 
-impl TryFrom<&str> for Role {
-    type Error = String;
+impl std::str::FromStr for Role {
+    type Err = String;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "ADMIN" => Ok(Role::Admin),
             "USER" => Ok(Role::User),
@@ -55,4 +55,17 @@ pub struct UserInfo {
     pub id: String,
     pub email: String,
     pub role: Role,
+}
+
+/// A user row as shown in the admin user list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub id: String,
+    pub email: String,
+    pub role: Role,
+    pub created_at: String,
+    /// Bytes stored in files that have not expired yet.
+    pub used_bytes: i64,
+    /// Per-user quota override: `None` = global default, `Some(0)` = unlimited.
+    pub quota_bytes: Option<i64>,
 }

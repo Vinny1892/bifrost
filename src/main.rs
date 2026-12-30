@@ -5,10 +5,12 @@
 //! Starts an Axum HTTP server on `0.0.0.0:8080` (or configured address).
 //! The router exposes:
 //!
-//! * `POST /api/upload`               — multipart file upload
+//! * `POST /api/upload`               — multipart file upload (signed in)
 //! * `GET  /f/:file_id`               — streaming file download
-//! * `GET  /share/:token`             — share-link redirect
+//! * `GET  /share/:token`             — 10-minute share-link download
+//! * `GET  /api/ice-config?session=`  — STUN/TURN servers for a P2P session
 //! * `GET  /ws/signal/:session_id`    — WebRTC signaling WebSocket
+//! * `GET  /healthz`                  — liveness/readiness probe
 //!
 //! Dioxus server functions (`get_file_info`, `generate_share_link`,
 //! `create_p2p_session`) are available via the fullstack runtime on the
@@ -34,15 +36,45 @@ use app::App;
 fn main() {
     #[cfg(feature = "server")]
     {
-        tokio::runtime::Runtime::new()
-            .expect("failed to create tokio runtime")
-            .block_on(run_server());
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        let args: Vec<String> = std::env::args().collect();
+        match args.get(1).map(String::as_str) {
+            // `hermes backup <dest>`: encrypted, consistent copy of the live DB.
+            Some("backup") => {
+                let Some(dest) = args.get(2) else {
+                    eprintln!("usage: hermes backup <destination.db>");
+                    std::process::exit(2);
+                };
+                if let Err(e) = runtime.block_on(run_backup(dest)) {
+                    eprintln!("backup failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            _ => runtime.block_on(run_server()),
+        }
     }
 
     #[cfg(not(feature = "server"))]
     {
         dioxus::launch(App);
     }
+}
+
+// ── Backup ────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "server")]
+async fn run_backup(dest: &str) -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    let cfg = server::config::HermesConfig::load();
+    let key = cfg
+        .database
+        .key
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("HERMES_DB_KEY is not set"))?;
+    let pool = server::db::init_db(&cfg.database.url, key).await?;
+    server::db::backup_to(&pool, std::path::Path::new(dest), key).await?;
+    println!("encrypted backup written to {dest} (same HERMES_DB_KEY)");
+    Ok(())
 }
 
 // ── Server entry point ────────────────────────────────────────────────────────
@@ -58,12 +90,13 @@ async fn run_server() {
         cleanup,
         config::HermesConfig,
         db::{init_db, set_global_pool},
-        download::{download_handler, share_link_handler},
-        signaling::{signaling_ws_handler, SignalingRegistry},
+        download::{download_handler, health_handler, share_link_handler},
+        ice::{ice_config_handler, IceState},
+        signaling::{signaling_ws_handler, SignalingRegistry, SignalingState},
         storage::{LocalStorage, S3Storage, StorageRouter},
         upload::{upload_handler, AppState},
     };
-    use tower_http::cors::CorsLayer;
+    use server::config::QuotaBytes;
 
     // Load .env file if present. Must run BEFORE HermesConfig::load() so
     // env vars from .env are visible. dotenvy never overwrites existing
@@ -81,10 +114,23 @@ async fn run_server() {
         )
         .init();
 
-    // Override DATABASE_URL so sqlx picks it up
-    std::env::set_var("DATABASE_URL", &cfg.database.url);
+    // The whole database is encrypted (SQLCipher); refuse to run without a key.
+    let Some(db_key) = cfg.database.key.clone() else {
+        tracing::error!(
+            "HERMES_DB_KEY is not set. The database is encrypted and needs a key of at least {} characters \
+             (generate one with `openssl rand -hex 32`). Keep it safe: without it the data cannot be read.",
+            server::db::MIN_KEY_LEN
+        );
+        std::process::exit(1);
+    };
 
-    let pool = init_db().await.expect("database init failed");
+    let pool = match init_db(&cfg.database.url, &db_key).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            tracing::error!("database init failed: {e}");
+            std::process::exit(1);
+        }
+    };
     set_global_pool(pool.clone());
 
     seed_admin_if_empty(&pool, &cfg.admin.email, cfg.admin.password.as_deref())
@@ -118,27 +164,73 @@ async fn run_server() {
 
     let router = Arc::new(StorageRouter::new(cfg.storage.clone(), local, s3));
 
+    let max_upload_bytes = match cfg.server.max_upload_size {
+        QuotaBytes::Unlimited => None,
+        QuotaBytes::Bytes(b) => Some(b),
+    };
+
     let state = AppState {
         db: pool.clone(),
         storage: router.clone(),
+        max_upload_bytes,
     };
 
-    let registry = SignalingRegistry::default();
+    let signaling = SignalingState {
+        registry: SignalingRegistry::default(),
+        db: pool.clone(),
+    };
+
+    let http = reqwest::Client::new();
+    let turn = std::sync::Arc::new(std::sync::RwLock::new(cfg.turn.clone()));
+
+    // R2/TURN saved in Settings → Integrations (env/TOML values win).
+    let integrations = server::integrations::Integrations::new(
+        cfg.storage.s3.clone(),
+        &cfg.turn,
+        router.clone(),
+        turn.clone(),
+        http.clone(),
+    );
+    integrations.load_saved(&pool).await;
+    server::integrations::set_global(integrations);
+
+    let ice = IceState {
+        db: pool.clone(),
+        turn,
+        http,
+    };
+
+    if cfg.server.cookie_secure() {
+        tracing::info!("session cookie: Secure");
+    } else {
+        tracing::warn!("session cookie is NOT Secure (base_url is not https); set COOKIE_SECURE=true behind a TLS proxy");
+    }
+    // The global copy is read by server functions; it never needs the DB key.
+    let mut global_cfg = cfg.clone();
+    global_cfg.database.key = None;
+    server::config::set_global(global_cfg);
 
     tokio::spawn(cleanup::run(pool, router));
 
-    // Custom API routes (state fully resolved → Router<()>)
+    // Multipart framing adds a little on top of the file itself.
+    let body_limit = match max_upload_bytes {
+        Some(max) => DefaultBodyLimit::max(usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1024 * 1024)),
+        None => DefaultBodyLimit::disable(),
+    };
+
+    // Custom API routes (state fully resolved → Router<()>). No CORS layer:
+    // the UI is same-origin, and other sites must not call these.
     let api_router: Router = Router::new()
-        .route("/api/upload", routing::post(upload_handler))
+        .route("/api/upload", routing::post(upload_handler).layer(body_limit))
         .route("/f/{file_id}", routing::get(download_handler))
         .route("/share/{token}", routing::get(share_link_handler))
+        .route("/healthz", routing::get(health_handler))
         .with_state(state.clone())
+        .route("/api/ice-config", routing::get(ice_config_handler).with_state(ice))
         .route(
             "/ws/signal/{session_id}",
-            routing::get(signaling_ws_handler).with_state(registry),
-        )
-        .layer(CorsLayer::permissive())
-        .layer(DefaultBodyLimit::disable());
+            routing::get(signaling_ws_handler).with_state(signaling),
+        );
 
     // Dioxus fullstack router: serves assets, server functions, and SSR fallback.
     // We merge the API router FIRST so those routes take priority.
