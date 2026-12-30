@@ -59,9 +59,24 @@ async fn setup() -> (Router, sqlx::SqlitePool, Arc<StorageRouter>, tempfile::Tem
 
 /// Creates a user and returns a `Cookie` header value for its session.
 async fn login_cookie(db: &sqlx::SqlitePool, email: &str) -> String {
-    auth::create_user(db, email, "correct-horse-battery", Role::User).await.unwrap();
+    login_cookie_as(db, email, Role::User).await
+}
+
+/// Creates a user with `role` and returns a `Cookie` header value for its session.
+async fn login_cookie_as(db: &sqlx::SqlitePool, email: &str, role: Role) -> String {
+    auth::create_user(db, email, "correct-horse-battery", role).await.unwrap();
     let resp = auth::login(db, email, "correct-horse-battery").await.unwrap();
     format!("{}={}", auth::SESSION_COOKIE, resp.token)
+}
+
+/// Marks `file_id` as uploaded by the user with `email`.
+async fn set_owner(db: &sqlx::SqlitePool, file_id: &str, email: &str) {
+    sqlx::query("UPDATE files SET user_id = (SELECT id FROM users WHERE email = ?) WHERE id = ?")
+        .bind(email)
+        .bind(file_id)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 fn get_request(uri: &str, cookie: Option<&str>) -> Request<Body> {
@@ -111,6 +126,7 @@ async fn download_existing_file_returns_200_with_headers() {
 
     let id = "aaaaaaaa-bb00-0000-0000-000000000001";
     insert_test_file(&db, id, "report.pdf", 7).await;
+    set_owner(&db, id, "download_existing_fi@example.com").await;
     router
         .backend_for(BackendKind::Local)
         .unwrap()
@@ -316,6 +332,78 @@ async fn share_link_without_session_is_refused() {
 
     let resp = app.oneshot(get_request("/share/tok123", None)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+// ── Owner-or-admin on /f/{id} ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn download_of_another_users_file_returns_404() {
+    let (app, db, router, _dir) = setup().await;
+    let _owner = login_cookie(&db, "owner_f@example.com").await;
+    let intruder = login_cookie(&db, "intruder_f@example.com").await;
+
+    let id = "aaaaaaaa-bb00-0000-0000-000000000020";
+    insert_test_file(&db, id, "private.pdf", 7).await;
+    set_owner(&db, id, "owner_f@example.com").await;
+    router.backend_for(BackendKind::Local).unwrap().put(id, Bytes::from("x")).await.unwrap();
+
+    // Same answer as a missing file: the ID can't be probed.
+    let resp = app.oneshot(get_request(&format!("/f/{id}"), Some(&intruder))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_can_download_any_users_file() {
+    let (app, db, router, _dir) = setup().await;
+    let _owner = login_cookie(&db, "owner_a@example.com").await;
+    let admin = login_cookie_as(&db, "admin_a@example.com", Role::Admin).await;
+
+    let id = "aaaaaaaa-bb00-0000-0000-000000000021";
+    insert_test_file(&db, id, "report.pdf", 7).await;
+    set_owner(&db, id, "owner_a@example.com").await;
+    router.backend_for(BackendKind::Local).unwrap().put(id, Bytes::from("x")).await.unwrap();
+
+    let resp = app.oneshot(get_request(&format!("/f/{id}"), Some(&admin))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unowned_file_is_admin_only() {
+    let (app, db, router, _dir) = setup().await;
+    let user = login_cookie(&db, "plain_u@example.com").await;
+    let admin = login_cookie_as(&db, "admin_u@example.com", Role::Admin).await;
+
+    let id = "aaaaaaaa-bb00-0000-0000-000000000022";
+    insert_test_file(&db, id, "legacy.bin", 7).await; // user_id NULL
+    router.backend_for(BackendKind::Local).unwrap().put(id, Bytes::from("x")).await.unwrap();
+
+    let resp = app.clone().oneshot(get_request(&format!("/f/{id}"), Some(&user))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = app.oneshot(get_request(&format!("/f/{id}"), Some(&admin))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn share_token_grants_download_to_other_signed_in_users() {
+    let (app, db, router, _dir) = setup().await;
+    let _owner = login_cookie(&db, "owner_s@example.com").await;
+    let friend = login_cookie(&db, "friend_s@example.com").await;
+
+    let file_id = "aaaaaaaa-bb00-0000-0000-000000000023";
+    insert_test_file(&db, file_id, "shared.zip", 7).await;
+    set_owner(&db, file_id, "owner_s@example.com").await;
+    router.backend_for(BackendKind::Local).unwrap().put(file_id, Bytes::from("zip")).await.unwrap();
+    let expires = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    sqlx::query("INSERT INTO share_links (token, file_id, created_at, expires_at) VALUES ('tokfriend', ?, ?, ?)")
+        .bind(file_id)
+        .bind(Utc::now().to_rfc3339())
+        .bind(&expires)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let resp = app.oneshot(get_request("/share/tokfriend", Some(&friend))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ── Upload handler ────────────────────────────────────────────────────────────

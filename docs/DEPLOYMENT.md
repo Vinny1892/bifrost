@@ -28,7 +28,7 @@ it in. Never commit the real `.env`. The essentials:
 | `BASE_URL` | Public `https://` URL. |
 | `COOKIE_SECURE=true` | The session cookie is `HttpOnly; SameSite=Lax`, and with this also `Secure`. Defaults to true when `BASE_URL` is https. |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin, created only when the database has no users. If the password is unset, a random one is generated and printed **once** in the log (`docker logs`). A password you set is never logged. |
-| `MAX_UPLOAD_SIZE` | Per-file cap (default `2GB`; binary units). Behind Cloudflare Free keep `100MB`, Cloudflare's own request limit. |
+| `MAX_UPLOAD_SIZE` | Per-file cap (default `100MB`, binary units: Cloudflare Free's own request limit). Raise it only when no proxy caps the body. |
 
 An existing unencrypted database (from an older version) is encrypted in place
 on the first boot with `HERMES_DB_KEY`.
