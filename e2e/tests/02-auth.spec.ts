@@ -26,7 +26,8 @@ test.describe('Authentication', () => {
     });
 
     await page.goto('/settings');
-    await page.waitForURL('**/login', { timeout: 10_000 });
+    // Protected pages send you to /login?next=<page> so you come back after login.
+    await page.waitForURL(/\/login\?next=\/settings$/, { timeout: 10_000 });
   });
 
   test('successful login redirects to home and renders app', async ({ page }) => {
