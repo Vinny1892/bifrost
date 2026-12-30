@@ -38,7 +38,7 @@ fn internal(e: impl std::fmt::Display) -> HandlerError {
 
 /// Resolves the session user. Without a valid session browsers go to the
 /// login page (and back to `path` afterwards) and API clients get `401`.
-async fn require_session(state: &AppState, headers: &HeaderMap, path: &str) -> Result<UserInfo, Response> {
+async fn require_session(state: &AppState, headers: &HeaderMap, path: &str) -> Result<UserInfo, Box<Response>> {
     if let Ok(user) = super::auth::user_from_headers(&state.db, headers).await {
         return Ok(user);
     }
@@ -46,11 +46,11 @@ async fn require_session(state: &AppState, headers: &HeaderMap, path: &str) -> R
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
-    Err(if wants_html {
+    Err(Box::new(if wants_html {
         Redirect::to(&format!("/login?next={path}")).into_response()
     } else {
         (StatusCode::UNAUTHORIZED, "not authenticated").into_response()
-    })
+    }))
 }
 
 /// Handles `GET /f/{file_id}`: the uploader or an admin only.
@@ -61,7 +61,7 @@ pub async fn download_handler(
 ) -> Response {
     let user = match require_session(&state, &headers, &format!("/f/{file_id}")).await {
         Ok(user) => user,
-        Err(rejection) => return rejection,
+        Err(rejection) => return *rejection,
     };
     stream_file(&state, &file_id.to_string(), Some(&user)).await.into_response()
 }
@@ -78,7 +78,7 @@ pub async fn share_link_handler(
         return (StatusCode::NOT_FOUND, "link not found or expired").into_response();
     }
     if let Err(rejection) = require_session(&state, &headers, &format!("/share/{token}")).await {
-        return rejection;
+        return *rejection;
     }
     share_download(&state, &token).await.into_response()
 }

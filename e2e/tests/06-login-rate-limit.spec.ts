@@ -9,7 +9,9 @@ import { test, expect } from '@playwright/test';
 import { waitForWasm } from '../fixtures/helpers';
 
 test('6th login attempt from the same IP within a minute gets 429', async ({ browser }) => {
-  const ip = `2001:db8::${Math.floor(Math.random() * 0xffff).toString(16)}:${Date.now() % 0xffff}`;
+  // Both groups hex (max 4 digits each), or the server rejects the address.
+  const hex = (n: number) => (Math.floor(n) % 0x10000).toString(16);
+  const ip = `2001:db8::${hex(Math.random() * 0x10000)}:${hex(Date.now())}`;
   // Anonymous context: drop the inherited admin session.
   const ctx = await browser.newContext({
     storageState: { cookies: [], origins: [] },
