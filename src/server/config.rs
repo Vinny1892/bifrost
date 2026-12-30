@@ -46,6 +46,10 @@ pub struct HermesConfig {
     pub storage: StorageAppConfig,
     #[serde(default)]
     pub turn: TurnConfig,
+    /// True when `STORAGE_DEFAULT_QUOTA` / `STORAGE_DEFAULT_LOCAL_RATIO` were
+    /// set in the environment: those override what the admin saved.
+    #[serde(skip)]
+    pub storage_defaults_from_env: bool,
 }
 
 // ── Sub-sections ──────────────────────────────────────────────────────────────
@@ -286,6 +290,7 @@ pub fn global() -> &'static HermesConfig {
         admin: AdminConfig::default(),
         storage: StorageAppConfig::default(),
         turn: TurnConfig::default(),
+        storage_defaults_from_env: false,
     })
 }
 
@@ -312,6 +317,7 @@ impl HermesConfig {
                 admin: AdminConfig::default(),
                 storage: StorageAppConfig::default(),
                 turn: TurnConfig::default(),
+                storage_defaults_from_env: false,
             }
         };
 
@@ -374,13 +380,19 @@ impl HermesConfig {
 
         if let Ok(v) = std::env::var("STORAGE_DEFAULT_QUOTA") {
             match parse_quota_str(&v) {
-                Ok(q) => self.storage.default_quota = q,
+                Ok(q) => {
+                    self.storage.default_quota = q;
+                    self.storage_defaults_from_env = true;
+                }
                 Err(e) => eprintln!("STORAGE_DEFAULT_QUOTA ignored: {e}"),
             }
         }
         if let Ok(v) = std::env::var("STORAGE_DEFAULT_LOCAL_RATIO") {
             match v.parse::<u8>() {
-                Ok(r) if r <= 100 => self.storage.default_local_ratio = r,
+                Ok(r) if r <= 100 => {
+                    self.storage.default_local_ratio = r;
+                    self.storage_defaults_from_env = true;
+                }
                 _ => eprintln!("STORAGE_DEFAULT_LOCAL_RATIO ignored: must be 0–100"),
             }
         }
@@ -452,9 +464,22 @@ pub mod keys {
     pub const STORAGE_S3_BUCKET: &str = "storage.s3.bucket";
     pub const STORAGE_S3_REGION: &str = "storage.s3.region";
     pub const STORAGE_S3_ENDPOINT: &str = "storage.s3.endpoint";
-    /// Legacy keys: no longer written, deleted on boot.
+    /// R2/S3 credentials saved from Settings → Integrations (encrypted DB).
     pub const STORAGE_S3_ACCESS_KEY_ID: &str = "storage.s3.access_key_id";
     pub const STORAGE_S3_SECRET_ACCESS_KEY: &str = "storage.s3.secret_access_key";
+    /// Cloudflare TURN credentials saved from Settings → Integrations.
+    pub const TURN_CF_KEY_ID: &str = "turn.cloudflare_key_id";
+    pub const TURN_CF_API_TOKEN: &str = "turn.cloudflare_api_token";
+    /// Managed by `server::integrations`; never listed by `get_app_config`.
+    pub const INTEGRATION: &[&str] = &[
+        STORAGE_S3_BUCKET,
+        STORAGE_S3_REGION,
+        STORAGE_S3_ENDPOINT,
+        STORAGE_S3_ACCESS_KEY_ID,
+        STORAGE_S3_SECRET_ACCESS_KEY,
+        TURN_CF_KEY_ID,
+        TURN_CF_API_TOKEN,
+    ];
     /// Keys the admin UI may change at runtime.
     pub const EDITABLE: &[&str] = &[STORAGE_DEFAULT_QUOTA, STORAGE_DEFAULT_LOCAL_RATIO];
 }
@@ -467,17 +492,35 @@ impl HermesConfig {
     pub async fn sync_to_db(&self, pool: &SqlitePool) -> anyhow::Result<()> {
         let quota_str = self.storage.default_quota.to_human();
 
-        let pairs: &[(&str, String)] = &[
+        let now = chrono::Utc::now().to_rfc3339();
+
+        // Storage defaults are editable in Settings: hermes.toml only seeds
+        // them on first boot, so a restart never undoes the admin's choice.
+        // An explicit env var still wins.
+        let defaults = [
             (keys::STORAGE_DEFAULT_QUOTA, quota_str),
-            (
-                keys::STORAGE_DEFAULT_LOCAL_RATIO,
-                self.storage.default_local_ratio.to_string(),
-            ),
+            (keys::STORAGE_DEFAULT_LOCAL_RATIO, self.storage.default_local_ratio.to_string()),
+        ];
+        for (key, value) in &defaults {
+            if self.storage_defaults_from_env {
+                upsert(pool, key, value, &now).await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO server_config (key, value, updated_at) VALUES (?, ?, ?)
+                     ON CONFLICT(key) DO NOTHING",
+                )
+                .bind(key)
+                .bind(value)
+                .bind(&now)
+                .execute(pool)
+                .await?;
+            }
+        }
+
+        let pairs: &[(&str, String)] = &[
             (keys::SERVER_BASE_URL, self.server.base_url.clone()),
             (keys::SERVER_LOG, self.server.log.clone()),
         ];
-
-        let now = chrono::Utc::now().to_rfc3339();
 
         for (key, value) in pairs {
             sqlx::query(
@@ -493,24 +536,11 @@ impl HermesConfig {
             .await?;
         }
 
-        // Credentials never live in the database: older versions stored them
-        // here, so wipe any leftovers.
-        sqlx::query("DELETE FROM server_config WHERE key IN (?, ?)")
-            .bind(keys::STORAGE_S3_ACCESS_KEY_ID)
-            .bind(keys::STORAGE_S3_SECRET_ACCESS_KEY)
-            .execute(pool)
-            .await?;
-
         if let Some(local) = &self.storage.local {
             upsert(pool, keys::STORAGE_LOCAL_PATH, &local.path, &now).await?;
         }
-        if let Some(s3) = &self.storage.s3 {
-            upsert(pool, keys::STORAGE_S3_BUCKET, &s3.bucket, &now).await?;
-            upsert(pool, keys::STORAGE_S3_REGION, &s3.region, &now).await?;
-            if let Some(ep) = &s3.endpoint {
-                upsert(pool, keys::STORAGE_S3_ENDPOINT, ep, &now).await?;
-            }
-        }
+        // R2/S3 and TURN values from env/TOML stay in memory only; the
+        // integration keys in the table belong to Settings → Integrations.
 
         Ok(())
     }

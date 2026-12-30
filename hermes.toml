@@ -16,6 +16,9 @@ max_upload_size = "2GB"
 
 [database]
 url = "sqlite:hermes.db"
+# The whole database is encrypted (SQLCipher). Set the key with the
+# HERMES_DB_KEY env var (required, >= 32 chars; `openssl rand -hex 32`).
+# Don't put it in this file.
 
 [admin]
 email = "admin@hermes.local"
@@ -36,9 +39,9 @@ default_local_ratio = 100
 path = "./storage/uploads"
 
 # ── S3-compatible backend (AWS S3, Cloudflare R2, MinIO) ─────────────────────
-# Uncomment to enable. Prefer env vars (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY)
-# for the credentials so they never sit in a file. Credentials are never stored
-# in the database or shown in the UI.
+# Easiest: configure R2 in the app (Settings → Integrations); it is stored in
+# the encrypted database and applied without a restart. Values here or in env
+# vars win and show as read-only in the app.
 #
 # Cloudflare R2:
 # [storage.s3]
@@ -49,8 +52,8 @@ path = "./storage/uploads"
 # To store only on R2, also set default_local_ratio = 0 above.
 
 # ── P2P relay (TURN) ─────────────────────────────────────────────────────────
-# Cloudflare Realtime TURN (credentials generated per session) — prefer the
-# CF_TURN_KEY_ID / CF_TURN_API_TOKEN env vars. Or a static coturn server.
+# Easiest: Settings → Integrations in the app. Or Cloudflare Realtime TURN via
+# CF_TURN_KEY_ID / CF_TURN_API_TOKEN env vars, or a static coturn server.
 #
 # [turn]
 # cloudflare_key_id    = ""

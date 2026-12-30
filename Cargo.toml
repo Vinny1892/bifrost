@@ -82,6 +82,11 @@ path = "tests/signaling.rs"
 required-features = ["server"]
 
 [[test]]
+name = "integrations"
+path = "tests/integrations.rs"
+required-features = ["server"]
+
+[[test]]
 name = "db"
 path = "tests/db.rs"
 required-features = ["server"]

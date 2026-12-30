@@ -180,10 +180,24 @@ async fn run_server() {
         db: pool.clone(),
     };
 
+    let http = reqwest::Client::new();
+    let turn = std::sync::Arc::new(std::sync::RwLock::new(cfg.turn.clone()));
+
+    // R2/TURN saved in Settings → Integrations (env/TOML values win).
+    let integrations = server::integrations::Integrations::new(
+        cfg.storage.s3.clone(),
+        &cfg.turn,
+        router.clone(),
+        turn.clone(),
+        http.clone(),
+    );
+    integrations.load_saved(&pool).await;
+    server::integrations::set_global(integrations);
+
     let ice = IceState {
         db: pool.clone(),
-        turn: cfg.turn.clone(),
-        http: reqwest::Client::new(),
+        turn,
+        http,
     };
 
     if cfg.server.cookie_secure() {

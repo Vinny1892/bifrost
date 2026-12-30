@@ -17,8 +17,8 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AppConfigEntry, CreateSessionResponse, FileInfo, LoginResponse, ShareLinkResponse,
-    UserInfo, UserSummary,
+    AppConfigEntry, CreateSessionResponse, FileInfo, IntegrationStatus, LoginResponse,
+    ShareLinkResponse, UserInfo, UserSummary,
 };
 
 /// Message returned when the request carries no valid session.
@@ -281,7 +281,7 @@ pub async fn generate_share_link(file_id: String) -> Result<ShareLinkResponse, S
 
 // ── App config (admin) ────────────────────────────────────────────────────────
 
-/// Returns the `server_config` rows. Credentials are never stored there.
+/// Returns the general `server_config` rows (integrations excluded).
 #[server]
 pub async fn get_app_config() -> Result<Vec<AppConfigEntry>, ServerFnError> {
     use crate::server::config::keys;
@@ -289,16 +289,17 @@ pub async fn get_app_config() -> Result<Vec<AppConfigEntry>, ServerFnError> {
     guard::require_admin().await?;
     let pool = crate::server::db::global_pool();
     let rows = sqlx::query_as::<_, (String, String)>(
-        "SELECT key, value FROM server_config WHERE key NOT IN (?, ?) ORDER BY key",
+        "SELECT key, value FROM server_config ORDER BY key",
     )
-    .bind(keys::STORAGE_S3_ACCESS_KEY_ID)
-    .bind(keys::STORAGE_S3_SECRET_ACCESS_KEY)
     .fetch_all(pool)
     .await
     .map_err(guard::internal)?;
 
+    // Integration settings (with secrets) are only exposed, masked, by
+    // `get_integrations`.
     Ok(rows
         .into_iter()
+        .filter(|(key, _)| !keys::INTEGRATION.contains(&key.as_str()))
         .map(|(key, value)| AppConfigEntry { key, value })
         .collect())
 }
@@ -331,6 +332,67 @@ pub async fn set_app_config(key: String, value: String) -> Result<(), ServerFnEr
     config::db_set(crate::server::db::global_pool(), &key, &value)
         .await
         .map_err(guard::internal)
+}
+
+// ── Integrations (admin) ─────────────────────────────────────────────────────
+
+/// Cloudflare R2 and TURN status. Never returns secrets.
+#[server]
+pub async fn get_integrations() -> Result<IntegrationStatus, ServerFnError> {
+    guard::require_admin().await?;
+    let i = crate::server::integrations::global().map_err(guard::internal)?;
+    i.status(crate::server::db::global_pool()).await.map_err(guard::internal)
+}
+
+/// Tests and saves R2 credentials; applied immediately. An empty
+/// `secret_access_key` keeps the stored one.
+#[server]
+pub async fn save_r2(
+    account_or_endpoint: String,
+    bucket: String,
+    access_key_id: String,
+    secret_access_key: String,
+) -> Result<(), ServerFnError> {
+    guard::require_admin().await?;
+    let i = crate::server::integrations::global().map_err(guard::internal)?;
+    i.save_r2(
+        crate::server::db::global_pool(),
+        &account_or_endpoint,
+        &bucket,
+        &access_key_id,
+        &secret_access_key,
+    )
+    .await
+    .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server]
+pub async fn clear_r2() -> Result<(), ServerFnError> {
+    guard::require_admin().await?;
+    let i = crate::server::integrations::global().map_err(guard::internal)?;
+    i.clear_r2(crate::server::db::global_pool())
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+/// Tests and saves Cloudflare TURN credentials; applied immediately. An
+/// empty `api_token` keeps the stored one.
+#[server]
+pub async fn save_turn(key_id: String, api_token: String) -> Result<(), ServerFnError> {
+    guard::require_admin().await?;
+    let i = crate::server::integrations::global().map_err(guard::internal)?;
+    i.save_turn(crate::server::db::global_pool(), &key_id, &api_token)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
+}
+
+#[server]
+pub async fn clear_turn() -> Result<(), ServerFnError> {
+    guard::require_admin().await?;
+    let i = crate::server::integrations::global().map_err(guard::internal)?;
+    i.clear_turn(crate::server::db::global_pool())
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))
 }
 
 // ── P2P sessions ──────────────────────────────────────────────────────────────

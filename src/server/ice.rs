@@ -27,7 +27,8 @@ const CREDENTIAL_TTL_SECS: u64 = 4 * 60 * 60;
 #[derive(Clone)]
 pub struct IceState {
     pub db: SqlitePool,
-    pub turn: TurnConfig,
+    /// Current TURN settings; replaced at runtime from Settings → Integrations.
+    pub turn: std::sync::Arc<std::sync::RwLock<TurnConfig>>,
     pub http: reqwest::Client,
 }
 
@@ -68,7 +69,7 @@ pub async fn ice_config_handler(
 }
 
 async fn turn_servers(state: &IceState) -> Vec<Value> {
-    let turn = &state.turn;
+    let turn = state.turn.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     if let (Some(key_id), Some(token)) = (&turn.cloudflare_key_id, &turn.cloudflare_api_token) {
         match cloudflare_credentials(&state.http, key_id, token).await {
@@ -89,7 +90,7 @@ async fn turn_servers(state: &IceState) -> Vec<Value> {
 }
 
 /// Calls `POST https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers`.
-async fn cloudflare_credentials(
+pub async fn cloudflare_credentials(
     http: &reqwest::Client,
     key_id: &str,
     token: &str,
