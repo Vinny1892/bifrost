@@ -233,6 +233,7 @@ async fn hash_password_bounded(password: String) -> Result<String> {
 }
 
 /// [`login_from`] without a proxy-reported client IP (local runs, tests).
+#[allow(dead_code)]
 pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
     login_from(pool, email, password, None).await
 }
