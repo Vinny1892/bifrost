@@ -24,6 +24,9 @@ use crate::models::{
 /// Message returned when the request carries no valid session.
 pub const NOT_AUTHENTICATED: &str = "not authenticated";
 
+/// Message returned when a signed-in non-admin calls an admin function.
+pub const ADMIN_ONLY: &str = "admin only";
+
 #[cfg(feature = "server")]
 mod guard {
     use dioxus::fullstack::{FullstackContext, HeaderMap, HeaderValue};
@@ -51,21 +54,40 @@ mod guard {
         }
     }
 
-    /// The signed-in user and their session token.
+    /// `401 Unauthorized`: no valid session (or wrong credentials on login).
+    pub fn unauthorized(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 401,
+            details: None,
+        }
+    }
+
+    /// `403 Forbidden`: signed in, but the role may not do this.
+    pub fn forbidden(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 403,
+            details: None,
+        }
+    }
+
+    /// The signed-in user and their session token, or `401`.
     pub async fn current_user() -> Result<(UserInfo, String), ServerFnError> {
         let headers = headers().await?;
         let token = auth::token_from_headers(&headers)
-            .ok_or_else(|| ServerFnError::new(super::NOT_AUTHENTICATED))?;
+            .ok_or_else(|| unauthorized(super::NOT_AUTHENTICATED))?;
         let user = auth::validate_session(global_pool(), &token)
             .await
-            .map_err(|_| ServerFnError::new(super::NOT_AUTHENTICATED))?;
+            .map_err(|_| unauthorized(super::NOT_AUTHENTICATED))?;
         Ok((user, token))
     }
 
+    /// The signed-in admin: `401` without a session, `403` for other roles.
     pub async fn require_admin() -> Result<UserInfo, ServerFnError> {
         let (user, _) = current_user().await?;
         if user.role != Role::Admin {
-            return Err(ServerFnError::new("admin only"));
+            return Err(forbidden(super::ADMIN_ONLY));
         }
         Ok(user)
     }
@@ -96,7 +118,7 @@ pub async fn login_user(email: String, password: String) -> Result<LoginResponse
     let resp = crate::server::auth::login(crate::server::db::global_pool(), &email, &password)
         .await
         .map_err(|e| match e.to_string().as_str() {
-            "invalid credentials" => ServerFnError::new("invalid email or password"),
+            "invalid credentials" => guard::unauthorized("invalid email or password"),
             "too many attempts" => {
                 guard::too_many("too many failed attempts, try again in 15 minutes")
             }
