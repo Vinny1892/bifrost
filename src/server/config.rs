@@ -300,25 +300,14 @@ pub fn global() -> &'static BifrostConfig {
 
 // ── Loader ────────────────────────────────────────────────────────────────────
 
-/// Reads `name`, falling back to the pre-rename `legacy` variable.
-fn env_either(name: &str, legacy: &str) -> Option<String> {
-    std::env::var(name).or_else(|_| std::env::var(legacy)).ok()
-}
-
 impl BifrostConfig {
     /// Load configuration from the TOML file and apply env-var overrides.
     ///
     /// File path: `BIFROST_CONFIG` env var → `bifrost.toml` in the current directory.
     /// If no file is found, defaults are used.
     pub fn load() -> Self {
-        // HERMES_* / hermes.toml: names from before the rename, still honoured.
-        let path = env_either("BIFROST_CONFIG", "HERMES_CONFIG").unwrap_or_else(|| {
-            if !std::path::Path::new("bifrost.toml").exists() && std::path::Path::new("hermes.toml").exists() {
-                "hermes.toml".to_owned()
-            } else {
-                "bifrost.toml".to_owned()
-            }
-        });
+        let path = std::env::var("BIFROST_CONFIG")
+            .unwrap_or_else(|_| "bifrost.toml".to_owned());
 
         let mut cfg: BifrostConfig = if std::path::Path::new(&path).exists() {
             let text = std::fs::read_to_string(&path)
@@ -383,7 +372,7 @@ impl BifrostConfig {
         if let Ok(v) = std::env::var("DATABASE_URL") {
             self.database.url = v;
         }
-        if let Some(v) = env_either("BIFROST_DB_KEY", "HERMES_DB_KEY") {
+        if let Ok(v) = std::env::var("BIFROST_DB_KEY") {
             self.database.key = Some(v);
         }
         if let Ok(v) = std::env::var("ADMIN_EMAIL") {

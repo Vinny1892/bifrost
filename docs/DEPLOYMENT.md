@@ -152,11 +152,11 @@ included: back up the bucket separately if needed. The header of
 
 ### Upgrading from Hermes (pre-rename)
 
-The project was renamed Hermes → Bifrost. Existing deployments keep working:
-
-- `HERMES_DB_KEY` and `HERMES_CONFIG` are still read when the `BIFROST_*` names are unset, and `hermes.toml` is used if `bifrost.toml` is absent.
-- The image now keeps its data in `/var/lib/bifrost`. Mount the existing volume there and, to keep the old file name, set `DATABASE_URL=sqlite:/var/lib/bifrost/hermes.db`.
-- The session cookie is now `bifrost_session`: everyone signs in once more.
+The project was renamed Hermes → Bifrost and the old names are gone:
+rename `HERMES_DB_KEY` → `BIFROST_DB_KEY` (same value) and `HERMES_CONFIG` →
+`BIFROST_CONFIG`, mount the data volume at `/var/lib/bifrost` and, to keep the
+old file, set `DATABASE_URL=sqlite:/var/lib/bifrost/hermes.db`. The session
+cookie is now `bifrost_session`: everyone signs in once more.
 
 ### Cleanup
 
