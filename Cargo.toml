@@ -105,3 +105,8 @@ required-features = ["server"]
 name = "auth"
 path = "tests/auth.rs"
 required-features = ["server"]
+
+[[test]]
+name = "server_fns"
+path = "tests/server_fns.rs"
+required-features = ["server"]

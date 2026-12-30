@@ -192,6 +192,27 @@ async fn login_locks_out_after_repeated_failures() {
 }
 
 #[tokio::test]
+async fn lockout_from_one_client_ip_does_not_block_another() {
+    let pool = test_pool().await;
+    auth::create_user(&pool, "victim@example.com", "right-password-1", Role::Admin).await.unwrap();
+
+    // An anonymous attacker burns the failure budget for the victim's e-mail.
+    for _ in 0..5 {
+        assert!(auth::login_from(&pool, "victim@example.com", "wrong", Some("203.0.113.7")).await.is_err());
+    }
+    // The attacker's IP is locked out, even with the right password...
+    let err = auth::login_from(&pool, "victim@example.com", "right-password-1", Some("203.0.113.7"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "too many attempts");
+    // ...but the real owner, from another IP, still signs in.
+    let resp = auth::login_from(&pool, "VICTIM@example.com", "right-password-1", Some("198.51.100.20"))
+        .await
+        .unwrap();
+    assert_eq!(resp.email, "victim@example.com");
+}
+
+#[tokio::test]
 async fn change_password_requires_current_and_revokes_other_sessions() {
     let pool = test_pool().await;
     let user = auth::create_user(&pool, "pw@example.com", "first-password-1", Role::User).await.unwrap();
