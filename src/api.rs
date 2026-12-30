@@ -111,19 +111,24 @@ mod guard {
 /// in the HttpOnly cookie.
 #[server]
 pub async fn login_user(email: String, password: String) -> Result<LoginResponse, ServerFnError> {
-    if !crate::server::auth::login_allowed(&guard::headers().await?) {
+    let headers = guard::headers().await?;
+    if !crate::server::auth::login_allowed(&headers) {
         return Err(guard::too_many("too many login attempts, try again in a minute"));
     }
 
-    let resp = crate::server::auth::login(crate::server::db::global_pool(), &email, &password)
-        .await
-        .map_err(|e| match e.to_string().as_str() {
-            "invalid credentials" => guard::unauthorized("invalid email or password"),
-            "too many attempts" => {
-                guard::too_many("too many failed attempts, try again in 15 minutes")
-            }
-            _ => guard::internal(e),
-        })?;
+    let client_ip = crate::server::auth::client_ip(&headers);
+    let resp = crate::server::auth::login_from(
+        crate::server::db::global_pool(),
+        &email,
+        &password,
+        client_ip.as_deref(),
+    )
+    .await
+    .map_err(|e| match e.to_string().as_str() {
+        "invalid credentials" => guard::unauthorized("invalid email or password"),
+        "too many attempts" => guard::too_many("too many failed attempts, try again in 15 minutes"),
+        _ => guard::internal(e),
+    })?;
 
     guard::set_cookie(crate::server::auth::session_cookie(
         &resp.token,
