@@ -36,15 +36,45 @@ use app::App;
 fn main() {
     #[cfg(feature = "server")]
     {
-        tokio::runtime::Runtime::new()
-            .expect("failed to create tokio runtime")
-            .block_on(run_server());
+        let runtime = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        let args: Vec<String> = std::env::args().collect();
+        match args.get(1).map(String::as_str) {
+            // `hermes backup <dest>`: encrypted, consistent copy of the live DB.
+            Some("backup") => {
+                let Some(dest) = args.get(2) else {
+                    eprintln!("usage: hermes backup <destination.db>");
+                    std::process::exit(2);
+                };
+                if let Err(e) = runtime.block_on(run_backup(dest)) {
+                    eprintln!("backup failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+            _ => runtime.block_on(run_server()),
+        }
     }
 
     #[cfg(not(feature = "server"))]
     {
         dioxus::launch(App);
     }
+}
+
+// ── Backup ────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "server")]
+async fn run_backup(dest: &str) -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    let cfg = server::config::HermesConfig::load();
+    let key = cfg
+        .database
+        .key
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("HERMES_DB_KEY is not set"))?;
+    let pool = server::db::init_db(&cfg.database.url, key).await?;
+    server::db::backup_to(&pool, std::path::Path::new(dest), key).await?;
+    println!("encrypted backup written to {dest} (same HERMES_DB_KEY)");
+    Ok(())
 }
 
 // ── Server entry point ────────────────────────────────────────────────────────
@@ -84,10 +114,23 @@ async fn run_server() {
         )
         .init();
 
-    // Override DATABASE_URL so sqlx picks it up
-    std::env::set_var("DATABASE_URL", &cfg.database.url);
+    // The whole database is encrypted (SQLCipher); refuse to run without a key.
+    let Some(db_key) = cfg.database.key.clone() else {
+        tracing::error!(
+            "HERMES_DB_KEY is not set. The database is encrypted and needs a key of at least {} characters \
+             (generate one with `openssl rand -hex 32`). Keep it safe: without it the data cannot be read.",
+            server::db::MIN_KEY_LEN
+        );
+        std::process::exit(1);
+    };
 
-    let pool = init_db().await.expect("database init failed");
+    let pool = match init_db(&cfg.database.url, &db_key).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            tracing::error!("database init failed: {e}");
+            std::process::exit(1);
+        }
+    };
     set_global_pool(pool.clone());
 
     seed_admin_if_empty(&pool, &cfg.admin.email, cfg.admin.password.as_deref())
@@ -148,7 +191,10 @@ async fn run_server() {
     } else {
         tracing::warn!("session cookie is NOT Secure (base_url is not https); set COOKIE_SECURE=true behind a TLS proxy");
     }
-    server::config::set_global(cfg.clone());
+    // The global copy is read by server functions; it never needs the DB key.
+    let mut global_cfg = cfg.clone();
+    global_cfg.database.key = None;
+    server::config::set_global(global_cfg);
 
     tokio::spawn(cleanup::run(pool, router));
 

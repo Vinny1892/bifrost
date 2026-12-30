@@ -30,6 +30,9 @@ web-sys = { version = "0.3", features = ["Window", "Storage", "Location"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio-rustls", "chrono", "uuid", "migrate"] }
+# Same libsqlite3-sys sqlx uses, built as SQLCipher: the whole database file is
+# encrypted (AES-256). OpenSSL is compiled in, so no system library is needed.
+libsqlite3-sys = { version = "0.30", features = ["bundled-sqlcipher-vendored-openssl"] }
 axum = { version = "0.8", features = ["multipart", "ws"] }
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -76,6 +79,11 @@ required-features = ["server"]
 [[test]]
 name = "signaling"
 path = "tests/signaling.rs"
+required-features = ["server"]
+
+[[test]]
+name = "db"
+path = "tests/db.rs"
 required-features = ["server"]
 
 [[test]]

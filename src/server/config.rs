@@ -93,6 +93,10 @@ pub struct TurnConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
+    /// SQLCipher key for the whole database file. Prefer the `HERMES_DB_KEY`
+    /// env var; never commit it. Required to start the server.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,6 +242,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             url: "sqlite:hermes.db".to_owned(),
+            key: None,
         }
     }
 }
@@ -356,6 +361,9 @@ impl HermesConfig {
         }
         if let Ok(v) = std::env::var("DATABASE_URL") {
             self.database.url = v;
+        }
+        if let Ok(v) = std::env::var("HERMES_DB_KEY") {
+            self.database.key = Some(v);
         }
         if let Ok(v) = std::env::var("ADMIN_EMAIL") {
             self.admin.email = v;
