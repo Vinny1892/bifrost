@@ -232,18 +232,36 @@ async fn hash_password_bounded(password: String) -> Result<String> {
     tokio::task::spawn_blocking(move || hash_password(&password)).await?
 }
 
+/// [`login_from`] without a proxy-reported client IP (local runs, tests).
+pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
+    login_from(pool, email, password, None).await
+}
+
 /// Validates credentials and creates a session token valid for [`SESSION_HOURS`].
 ///
 /// Errors with `"invalid credentials"` on a wrong e-mail or password and with
-/// `"too many attempts"` after [`MAX_FAILURES`] failures for the same e-mail.
-pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
-    let key = email.trim().to_lowercase();
-    if is_locked_out(&key) {
+/// `"too many attempts"` after [`MAX_FAILURES`] failures for the same e-mail
+/// from the same `client_ip`. The lockout is per (e-mail, client IP) so an
+/// anonymous attacker can't lock the real owner out from every other address;
+/// without a client IP it falls back to the e-mail alone.
+pub async fn login_from(
+    pool: &SqlitePool,
+    email: &str,
+    password: &str,
+    client_ip: Option<&str>,
+) -> Result<LoginResponse> {
+    let email_key = email.trim().to_lowercase();
+    let key = match client_ip {
+        Some(ip) => format!("{email_key}|{ip}"),
+        None => email_key.clone(),
+    };
+    let key = key.as_str();
+    if is_locked_out(key) {
         return Err(anyhow!("too many attempts"));
     }
 
     let row = sqlx::query("SELECT id, email, password_hash, role FROM users WHERE lower(email) = ?")
-        .bind(&key)
+        .bind(&email_key)
         .fetch_optional(pool)
         .await?;
 
@@ -256,11 +274,11 @@ pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<Log
     let row = match (ok, row) {
         (true, Some(row)) => row,
         _ => {
-            record_failure(&key);
+            record_failure(key);
             return Err(anyhow!("invalid credentials"));
         }
     };
-    clear_failures(&key);
+    clear_failures(key);
 
     let role_str: String = row.get("role");
     let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
