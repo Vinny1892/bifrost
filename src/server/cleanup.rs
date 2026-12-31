@@ -3,7 +3,7 @@
 //! Runs at startup and then once per hour, removing:
 //! * Expired files from the storage backend **and** the database.
 //! * Expired share links.
-//! * Expired P2P sessions and login sessions.
+//! * Expired P2P sessions, login sessions and authentication challenges.
 //!
 //! Start this task once at server startup:
 //!
@@ -24,6 +24,7 @@ use sqlx::SqlitePool;
 
 use super::{
     auth::purge_expired_user_sessions,
+    challenges,
     sessions::purge_expired_sessions,
     storage::{BackendKind, StorageRouter},
 };
@@ -97,6 +98,11 @@ pub async fn run(db: SqlitePool, router: Arc<StorageRouter>) {
         match purge_expired_user_sessions(&db).await {
             Ok(n) => tracing::info!("cleanup: removed {n} expired login sessions"),
             Err(e) => tracing::error!("cleanup: login session purge failed: {e}"),
+        }
+
+        match challenges::purge_expired(&db).await {
+            Ok(n) => tracing::info!("cleanup: removed {n} expired auth challenges"),
+            Err(e) => tracing::error!("cleanup: auth challenge purge failed: {e}"),
         }
     }
 }

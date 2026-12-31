@@ -13,10 +13,12 @@
 //! | [`signaling`] | WebRTC signaling relay over WebSocket |
 //! | [`cleanup`] | Background task that deletes expired files/sessions |
 //! | [`auth`] | Passwords, sessions, session cookie, user management |
+//! | [`challenges`] | Short-lived 2FA and passkey challenges |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 //! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
 
 pub mod auth;
+pub mod challenges;
 pub mod cleanup;
 pub mod config;
 pub mod csrf;
