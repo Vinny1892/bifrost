@@ -58,6 +58,89 @@
 4. **1Password passkeys report sign counter 0 every time.** Login still succeeds; webauthn-rs must not treat 0 as a clone. Test in Task 5.
 5. **`base_url` with a port or trailing slash (`http://localhost:8080/`).** The rp_id is `localhost`, the origin has no slash, and the well-known JSON URLs have no double slash. Tests in Tasks 5 and 9.
 
+
+## Revisions from plan review (BINDING — they override the task text below)
+
+Every implementer reads this whole section plus their own task.
+
+**Task 1**
+
+- `user_totp.last_step` is `INTEGER NOT NULL DEFAULT 0`.
+- Add `user_totp.failed INTEGER NOT NULL DEFAULT 0` and `user_totp.locked_until TEXT`.
+- Every single-use consume is atomic:
+  - `DELETE … WHERE id=? AND kind=? AND expires_at > ? RETURNING …`, and treat 0 rows as `"challenge expired"`;
+  - add `take(pool, id, kind) -> Result<Challenge>`, which is get + delete in one statement;
+  - `fail` is `UPDATE … SET attempts=attempts+1 … RETURNING attempts`.
+- Add `find_step_up(pool, user_id, session_hash) -> Result<Option<Challenge>>`, which returns an unverified one, for the passkey step-up.
+
+**Task 2**
+
+- `confirm` writes `last_step` = the confirming code's step, so the confirmation code can't be replayed at the first login.
+- `confirm` returns recovery codes only if the user has none unused; otherwise an empty vec.
+- **Per-user TOTP throttle:**
+  - `verify` increments `failed` on a miss;
+  - at 5 misses it sets `locked_until = now+15 min` and returns `Err("too many attempts")` while locked;
+  - a hit resets `failed` to 0.
+  - Test `five_misses_lock_totp_for_user`.
+- `get_url()` from totp-rs omits default digits/period/algorithm and percent-encodes the label. Test only the `otpauth://totp/` prefix plus `issuer=Bifrost` plus that the secret is present.
+- QR: render `qr_png_base64` as a real `<img>`; the 1Password extension scans it.
+
+**Task 3**
+
+- `reset_user_2fa` / `set_mfa_required` when the admin has no factor return `"enable 2FA on your own account first"`, not a step-up error.
+
+**Task 4**
+
+- **Lockout:** `login_from` must NOT call `clear_failures` when it returns `NeedsFactor`/`NeedsEnrollment`; clear only when a session is issued. Make `record_failure`/`clear_failures` `pub(crate)` and key them with the normalized e-mail stored in the challenge.
+- **Cookies:** a response can carry only ONE `Set-Cookie` (`add_response_header` uses insert). When a session is issued from a challenge, set only the session cookie and delete the challenge row; the stale `bifrost_mfa` expires by itself.
+- **Enroll path:**
+  - re-check `!has_any_factor` at confirm/finish (else 401 `"login expired"`);
+  - after the first factor is enrolled (either path) revoke the user's OTHER sessions.
+- **Session path:** `enroll_totp_begin` requires step-up when `has_any_factor`. `enroll_totp_confirm` keeps the step-up requirement too, by checking it in begin and storing the pending state.
+- **Keep the wasm build green in this task:** adapt `src/pages/login.rs` minimally to the new `LoginStep`:
+  - `Session` → current behaviour;
+  - otherwise → a placeholder message. Task 7 replaces it.
+- **Tests:**
+  - `tests/auth.rs:209` uses `login_from(..).unwrap().email`; update it.
+  - `tests/server_fns.rs` can only call `set_global_pool` once: put the new checks inside the existing single test, or into helper fns called from it.
+  - Extend its `call` helper to return response headers so `Set-Cookie` can be asserted.
+- `require_2fa` / `require_2fa_guests` must NOT be in `keys::EDITABLE` (`set_app_config` can't touch them).
+
+**Task 5**
+
+- **Passkey login start:**
+  - Return `{ challenge_id, options }` in the BODY. Do not set `bifrost_mfa`; it would clobber a pending Mfa/Enroll on reload.
+  - `passkey_login_finish(challenge_id, credential)`.
+  - Rate-limit start with a separate looser limiter (30/min/IP) and finish with `login_allowed`.
+  - The JS re-arms the conditional get about every 4 min.
+- `start_discoverable_authentication` forces `mediation: "conditional"`. The button path strips `mediation` from the JSON before `navigator.credentials.get`.
+- **Registration:**
+  - On the Enroll path, keep the registration state inside the Enroll challenge (cookie id).
+  - On the session path, `passkey_register_start` returns `{ challenge_id, options }` and finish takes `challenge_id`. The challenge is bound to the user_id and checked.
+- **Making the WebAuthn instance:** build it lazily per call. If `base_url` has no domain (an IP) return `"passkeys unavailable on this host"`; TOTP keeps working.
+- **ResidentKey patch:** make it a separate fn `require_discoverable(&mut CreationChallengeResponse)` and unit-test it.
+- **softpasskey:**
+  - It cannot do resident keys, discoverable login or UV without `falsify_uv`. Use `SoftPasskey::new(true)` only for an integration test of `register_start` (UNPATCHED options) → `register_finish` → `factor_start` → `factor_finish`.
+  - Discoverable login is covered by the manual DevTools check in Task 9.
+  - Drop the zero-counter test; core accepts counter 0.
+- Passkey challenges are consumed atomically via `challenges::take`.
+
+**Task 6**
+
+- `step_up_totp` goes through the per-user TOTP throttle (Task 2). Never unlimited.
+- Step-up also gates:
+  - `create_user` when the new role is Admin;
+  - `reset_user_password`;
+  - `enroll_totp_begin` and `passkey_register_start` when `has_any_factor`.
+- `take_step_up` is atomic (DELETE … RETURNING).
+- UX: if a step-up code equals the one just used at login, the server answers `"code already used, wait for the next one"`.
+
+**Task 7**
+
+- The login e-mail input currently has `autocomplete: "email"` (`login.rs:194`); change it to `"username webauthn"`.
+- The secret has a "Copiar" button.
+- Do not claim that the `otpauth://` link opens 1Password; it is a convenience link only.
+
 ---
 
 ### Task 1: Migration and challenge store
