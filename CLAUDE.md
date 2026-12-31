@@ -28,6 +28,9 @@ cargo clippy --features server
 # Browser-side passkey helper tests (not run in CI)
 node --test tests/js/*.test.mjs
 
+# Post-deploy smoke test (healthz, login, chunked upload + sha256); see docs/DEPLOYMENT.md
+SMOKE_BASE_URL=... SMOKE_EMAIL=... SMOKE_PASSWORD=... python3 scripts/smoke.py
+
 # Way back in for a user who lost their second factor (same DB env as the server)
 bifrost reset-2fa <email>
 ```
