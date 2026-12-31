@@ -1,5 +1,9 @@
 use chrono::Utc;
-use bifrost::server::{auth, db::test_pool};
+use bifrost::server::{
+    auth,
+    challenges::{self, ChallengeKind},
+    db::test_pool,
+};
 use uuid::Uuid;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -206,10 +210,93 @@ async fn lockout_from_one_client_ip_does_not_block_another() {
         .unwrap_err();
     assert_eq!(err.to_string(), "too many attempts");
     // ...but the real owner, from another IP, still signs in.
-    let resp = auth::login_from(&pool, "VICTIM@example.com", "right-password-1", Some("198.51.100.20"))
+    let outcome = auth::login_from(&pool, "VICTIM@example.com", "right-password-1", Some("198.51.100.20"))
         .await
         .unwrap();
+    let auth::LoginOutcome::Session(resp) = outcome else { panic!("expected a session") };
     assert_eq!(resp.email, "victim@example.com");
+}
+
+async fn enable_totp(pool: &sqlx::SqlitePool, user_id: &str) {
+    sqlx::query("INSERT INTO user_totp (user_id, secret, confirmed_at) VALUES (?, 'JBSWY3DPEHPK3PXP', 'now')")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn password_of_user_with_factor_creates_no_session() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "twofa@example.com", "right-password-1", Role::User).await.unwrap();
+    enable_totp(&pool, &user.id).await;
+
+    let outcome = auth::login_from(&pool, " TwoFA@example.com", "right-password-1", None).await.unwrap();
+    match outcome {
+        auth::LoginOutcome::NeedsFactor { user_id, email, totp, passkey } => {
+            assert_eq!(user_id, user.id);
+            assert_eq!(email, "twofa@example.com");
+            assert!(totp);
+            assert!(!passkey);
+        }
+        _ => panic!("expected NeedsFactor"),
+    }
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_sessions").fetch_one(&pool).await.unwrap();
+    assert_eq!(sessions, 0);
+    assert!(auth::login(&pool, "twofa@example.com", "right-password-1").await.is_err());
+}
+
+#[tokio::test]
+async fn required_2fa_without_factor_needs_enrollment() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "new@example.com", "right-password-1", Role::User).await.unwrap();
+    auth::create_user(&pool, "guest2@example.com", "right-password-1", Role::Guest).await.unwrap();
+    sqlx::query("INSERT INTO server_config (key, value, updated_at) VALUES ('require_2fa', 'true', 'now')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let outcome = auth::login_from(&pool, "new@example.com", "right-password-1", None).await.unwrap();
+    assert!(
+        matches!(&outcome, auth::LoginOutcome::NeedsEnrollment { user_id, email }
+            if *user_id == user.id && email == "new@example.com"),
+        "expected NeedsEnrollment"
+    );
+    // Guests follow their own flag, which is off.
+    let outcome = auth::login_from(&pool, "guest2@example.com", "right-password-1", None).await.unwrap();
+    assert!(matches!(outcome, auth::LoginOutcome::Session(_)));
+}
+
+#[tokio::test]
+async fn password_step_does_not_clear_lockout_before_second_factor() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "slow@example.com", "right-password-1", Role::User).await.unwrap();
+    enable_totp(&pool, &user.id).await;
+    for _ in 0..4 {
+        assert!(auth::login_from(&pool, "slow@example.com", "wrong", Some("203.0.113.50")).await.is_err());
+    }
+    // The right password alone must not reset the failure count...
+    assert!(matches!(
+        auth::login_from(&pool, "slow@example.com", "right-password-1", Some("203.0.113.50")).await.unwrap(),
+        auth::LoginOutcome::NeedsFactor { .. }
+    ));
+    assert!(auth::login_from(&pool, "slow@example.com", "wrong", Some("203.0.113.50")).await.is_err());
+    // ...so the fifth failure locks the (e-mail, IP) out.
+    let err = auth::login_from(&pool, "slow@example.com", "right-password-1", Some("203.0.113.50"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "too many attempts");
+}
+
+#[tokio::test]
+async fn create_session_refuses_unknown_user() {
+    let pool = test_pool().await;
+    assert!(auth::create_session(&pool, "no-such-user").await.is_err());
+    let user = auth::create_user(&pool, "cs@example.com", "right-password-1", Role::Admin).await.unwrap();
+    let resp = auth::create_session(&pool, &user.id).await.unwrap();
+    assert_eq!(resp.email, "cs@example.com");
+    assert_eq!(resp.role, Role::Admin);
+    assert_eq!(auth::validate_session(&pool, &resp.token).await.unwrap().id, user.id);
 }
 
 #[tokio::test]
@@ -226,6 +313,26 @@ async fn change_password_requires_current_and_revokes_other_sessions() {
     assert!(auth::validate_session(&pool, &a.token).await.is_ok(), "current session stays");
     assert!(auth::validate_session(&pool, &b.token).await.is_err(), "other sessions revoked");
     assert!(auth::login(&pool, "pw@example.com", "second-password-2").await.is_ok());
+}
+
+/// A second-factor or enrolment challenge opened with the old password must
+/// not be able to finish a login after the password changed.
+#[tokio::test]
+async fn password_change_and_reset_purge_pending_challenges() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "ch@example.com", "first-password-1", Role::User).await.unwrap();
+    let session = auth::login(&pool, "ch@example.com", "first-password-1").await.unwrap();
+    let pending = |kind| challenges::create(&pool, kind, Some(&user.id), "{}");
+
+    let mfa = pending(ChallengeKind::Mfa).await.unwrap();
+    auth::reset_password(&pool, &user.id, "second-password-2").await.unwrap();
+    assert!(challenges::get(&pool, &mfa, ChallengeKind::Mfa).await.is_err(), "reset");
+
+    let enroll = pending(ChallengeKind::Enroll).await.unwrap();
+    auth::change_password(&pool, &user.id, "second-password-2", "third-password-3", &session.token)
+        .await
+        .unwrap();
+    assert!(challenges::get(&pool, &enroll, ChallengeKind::Enroll).await.is_err(), "change");
 }
 
 #[tokio::test]

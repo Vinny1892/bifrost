@@ -10,7 +10,7 @@ use argon2::{
     Argon2,
 };
 use chrono::{Duration, Utc};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::models::auth::{LoginResponse, Role, UserInfo, UserSummary};
@@ -123,12 +123,25 @@ static FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
 static DUMMY_HASH: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| hash_password(&random_password(24)).expect("dummy hash"));
 
-fn is_locked_out(key: &str) -> bool {
+/// The e-mail as typed, normalised the way failures are counted under.
+pub(crate) fn email_key(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+/// Lockout key: per (e-mail, client IP); the e-mail alone without an IP.
+pub(crate) fn failure_key(email_key: &str, client_ip: Option<&str>) -> String {
+    match client_ip {
+        Some(ip) => format!("{email_key}|{ip}"),
+        None => email_key.to_owned(),
+    }
+}
+
+pub(crate) fn is_locked_out(key: &str) -> bool {
     let map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     matches!(map.get(key), Some((n, since)) if *n >= MAX_FAILURES && since.elapsed() < LOCKOUT_WINDOW)
 }
 
-fn record_failure(key: &str) {
+pub(crate) fn record_failure(key: &str) {
     let mut map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(key.to_owned()).or_insert((0, std::time::Instant::now()));
     if entry.1.elapsed() >= LOCKOUT_WINDOW {
@@ -141,7 +154,7 @@ fn record_failure(key: &str) {
     }
 }
 
-fn clear_failures(key: &str) {
+pub(crate) fn clear_failures(key: &str) {
     FAILURES.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
 }
 
@@ -218,6 +231,26 @@ pub fn login_allowed(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
+/// Passkey login starts allowed per client IP in [`IP_WINDOW`]. Looser than
+/// [`MAX_ATTEMPTS_PER_IP`]: the login page re-arms the conditional request
+/// every few minutes and a start proves nothing.
+pub const MAX_PASSKEY_STARTS_PER_IP: usize = 30;
+
+static PASSKEY_START_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_PASSKEY_STARTS_PER_IP, IP_WINDOW));
+
+/// Per-IP throttle of `passkey_login_start`. Unlike [`login_allowed`],
+/// requests without a proxy-reported IP share one `"unknown"` bucket: a start
+/// stores a challenge row, and there is no per-e-mail lockout behind it.
+pub fn passkey_start_allowed(headers: &axum::http::HeaderMap) -> bool {
+    allow_passkey_start(&PASSKEY_START_LIMITER, headers)
+}
+
+fn allow_passkey_start(limiter: &RateLimiter, headers: &axum::http::HeaderMap) -> bool {
+    let key = client_ip(headers).unwrap_or_else(|| "unknown".to_owned());
+    limiter.allow(&key)
+}
+
 /// Rate-limit/lockout bucket key for one client address. A subscriber
 /// normally owns a whole IPv6 /64 and can rotate through it freely, so IPv6
 /// collapses to its /64; IPv4-mapped IPv6 collapses to the IPv4 address.
@@ -250,30 +283,47 @@ async fn hash_password_bounded(password: String) -> Result<String> {
     tokio::task::spawn_blocking(move || hash_password(&password)).await?
 }
 
-/// [`login_from`] without a proxy-reported client IP (local runs, tests).
-#[allow(dead_code)]
-pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
-    login_from(pool, email, password, None).await
+/// What a correct password leads to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginOutcome {
+    /// No second factor and none required: a session was created.
+    Session(LoginResponse),
+    /// The user has a second factor; no session yet.
+    NeedsFactor { user_id: String, email: String, totp: bool, passkey: bool },
+    /// 2FA is required for the user's role and they have no factor; no session.
+    NeedsEnrollment { user_id: String, email: String },
 }
 
-/// Validates credentials and creates a session token valid for [`SESSION_HOURS`].
+/// [`login_from`] without a proxy-reported client IP, for tests and local
+/// tools: fails unless the password alone signs the user in.
+#[allow(dead_code)]
+pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
+    match login_from(pool, email, password, None).await? {
+        LoginOutcome::Session(resp) => Ok(resp),
+        _ => Err(anyhow!("second factor required")),
+    }
+}
+
+/// Validates credentials and decides the next step: a user with a second
+/// factor → [`LoginOutcome::NeedsFactor`]; else, if their role requires 2FA →
+/// [`LoginOutcome::NeedsEnrollment`]; else a session valid for
+/// [`SESSION_HOURS`] is created.
 ///
 /// Errors with `"invalid credentials"` on a wrong e-mail or password and with
 /// `"too many attempts"` after [`MAX_FAILURES`] failures for the same e-mail
 /// from the same `client_ip`. The lockout is per (e-mail, client IP) so an
 /// anonymous attacker can't lock the real owner out from every other address;
-/// without a client IP it falls back to the e-mail alone.
+/// without a client IP it falls back to the e-mail alone. The failure count is
+/// only cleared once a session is issued: a correct password followed by wrong
+/// codes keeps counting.
 pub async fn login_from(
     pool: &SqlitePool,
     email: &str,
     password: &str,
     client_ip: Option<&str>,
-) -> Result<LoginResponse> {
-    let email_key = email.trim().to_lowercase();
-    let key = match client_ip {
-        Some(ip) => format!("{email_key}|{ip}"),
-        None => email_key.clone(),
-    };
+) -> Result<LoginOutcome> {
+    let email_key = email_key(email);
+    let key = failure_key(&email_key, client_ip);
     let key = key.as_str();
     if is_locked_out(key) {
         return Err(anyhow!("too many attempts"));
@@ -297,39 +347,110 @@ pub async fn login_from(
             return Err(anyhow!("invalid credentials"));
         }
     };
-    clear_failures(key);
 
     let role_str: String = row.get("role");
     let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
     let user_id: String = row.get("id");
     let email_out: String = row.get("email");
 
+    let (totp, passkey): (bool, bool) = sqlx::query_as(&format!(
+        "SELECT {}, {} FROM users u WHERE u.id = ?",
+        super::totp::HAS_TOTP,
+        super::totp::HAS_PASSKEY
+    ))
+    .bind(&user_id)
+    .fetch_one(pool)
+    .await?;
+    if totp || passkey {
+        return Ok(LoginOutcome::NeedsFactor { user_id, email: email_out, totp, passkey });
+    }
+    if super::mfa_policy::required_for(pool, role).await? {
+        return Ok(LoginOutcome::NeedsEnrollment { user_id, email: email_out });
+    }
+
+    let resp = create_session(pool, &user_id).await?;
+    clear_failures(key);
+    Ok(LoginOutcome::Session(resp))
+}
+
+/// Creates a session for `user_id`, valid for [`SESSION_HOURS`]. Fails with
+/// `"user not found"` when the user does not exist.
+pub async fn create_session(pool: &SqlitePool, user_id: &str) -> Result<LoginResponse> {
+    let mut conn = pool.acquire().await?;
+    insert_session(&mut conn, user_id, false).await
+}
+
+/// Creates a session at the end of a second-factor login or enrolment, only
+/// if the user still exists and still has a factor (checked in the INSERT
+/// itself, so a concurrent admin reset or deletion leaves no session behind).
+/// With `revoke_others`, the user's other sessions are deleted first, in the
+/// same transaction. Fails with `"user not found"` when nothing was created.
+pub(crate) async fn create_session_with_factor(
+    pool: &SqlitePool,
+    user_id: &str,
+    revoke_others: bool,
+) -> Result<LoginResponse> {
+    let mut tx = pool.begin().await?;
+    if revoke_others {
+        // A first factor: older sessions and any half-begun TOTP enrolment go.
+        for sql in [
+            "DELETE FROM user_sessions WHERE user_id = ?",
+            "DELETE FROM user_totp WHERE user_id = ? AND confirmed_at IS NULL",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
+        }
+    }
+    let resp = insert_session(&mut tx, user_id, true).await?;
+    tx.commit().await?;
+    Ok(resp)
+}
+
+/// Deletes every session of `user_id` except `keep_token`.
+pub(crate) async fn revoke_other_sessions(pool: &SqlitePool, user_id: &str, keep_token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token != ?")
+        .bind(user_id)
+        .bind(keep_token)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn insert_session(
+    db: &mut SqliteConnection,
+    user_id: &str,
+    require_factor: bool,
+) -> Result<LoginResponse> {
     let token = new_token();
     let now = Utc::now();
     let expires_at = (now + Duration::hours(SESSION_HOURS)).to_rfc3339();
-
-    sqlx::query(
-        "INSERT INTO user_sessions (token, user_id, created_at, expires_at)
-         VALUES (?, ?, ?, ?)",
-    )
+    let condition = if require_factor { super::totp::HAS_FACTOR } else { "1" };
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO user_sessions (token, user_id, created_at, expires_at) \
+         SELECT ?, u.id, ?, ? FROM users u WHERE u.id = ? AND {condition}"
+    ))
     .bind(&token)
-    .bind(&user_id)
     .bind(now.to_rfc3339())
     .bind(&expires_at)
-    .execute(pool)
+    .bind(user_id)
+    .execute(&mut *db)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(anyhow!("user not found"));
+    }
 
-    tracing::info!(email = %email_out, role = %role_str, "user logged in");
-
-    Ok(LoginResponse {
-        token,
-        email: email_out,
-        role,
-    })
+    let row = sqlx::query("SELECT email, role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(&mut *db)
+        .await?;
+    let role_str: String = row.get("role");
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
+    let email: String = row.get("email");
+    tracing::info!(email = %email, role = %role_str, "user logged in");
+    Ok(LoginResponse { token, email, role })
 }
 
 /// 256 random bits, hex-encoded.
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -376,20 +497,23 @@ pub fn clear_session_cookie(secure: bool) -> String {
     format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
 }
 
-/// Reads the session token from the cookie, or from `Authorization: Bearer`
-/// (for scripts and API clients).
-pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    let from_cookie = headers
+/// Value of the first cookie called `name`; `None` when absent or empty.
+pub(crate) fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(key, _)| *key == name)
         .map(|(_, value)| value.to_owned())
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+}
 
-    from_cookie.or_else(|| {
+/// Reads the session token from the cookie, or from `Authorization: Bearer`
+/// (for scripts and API clients).
+pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE).or_else(|| {
         headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -437,55 +561,68 @@ pub async fn change_password(
         return Err(anyhow!("current password is wrong"));
     }
 
-    set_password(pool, user_id, new).await?;
-    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token != ?")
+    set_password(pool, user_id, new, Some(keep_token)).await
+}
+
+/// The checks of [`reset_password`] that need no write: the password is
+/// strong enough and the user exists. Lets a caller refuse a typo before it
+/// spends a step-up.
+pub(crate) async fn check_password_reset(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+    check_password_strength(new)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?)")
         .bind(user_id)
-        .bind(keep_token)
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
+    if !exists {
+        return Err(anyhow!("user not found"));
+    }
     Ok(())
 }
 
 /// Admin action: sets a new password and signs the user out everywhere.
 pub async fn reset_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
     check_password_strength(new)?;
-    set_password(pool, user_id, new).await?;
-    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    set_password(pool, user_id, new, None).await
 }
 
-async fn set_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+/// Stores the new password and, in the same transaction, drops the user's
+/// sessions (all but `keep_token`) and pending challenges: a half-finished
+/// login made with the old password must not be completable.
+async fn set_password(
+    pool: &SqlitePool,
+    user_id: &str,
+    new: &str,
+    keep_token: Option<&str>,
+) -> Result<()> {
     let hash = hash_password_bounded(new.to_owned()).await?;
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(Utc::now().to_rfc3339())
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(anyhow!("user not found"));
     }
+    // `IS NOT` is true for every row when there is no token to keep.
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token IS NOT ?")
+        .bind(user_id)
+        .bind(keep_token)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM auth_challenges WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// Creates a user. E-mails are unique, case-insensitively.
 pub async fn create_user(pool: &SqlitePool, email: &str, password: &str, role: Role) -> Result<UserInfo> {
     let email = email.trim();
-    if !email.contains('@') || email.len() > 254 {
-        return Err(anyhow!("invalid e-mail"));
-    }
-    check_password_strength(password)?;
-
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE lower(email) = lower(?)")
-        .bind(email)
-        .fetch_one(pool)
-        .await?;
-    if exists {
-        return Err(anyhow!("e-mail already registered"));
-    }
+    check_new_user(pool, email, password).await?;
 
     let hash = hash_password_bounded(password.to_owned()).await?;
     let id = Uuid::new_v4().to_string();
@@ -504,6 +641,25 @@ pub async fn create_user(pool: &SqlitePool, email: &str, password: &str, role: R
     .await?;
 
     Ok(UserInfo { id, email: email.to_owned(), role })
+}
+
+/// The checks of [`create_user`] that need no write: a plausible e-mail not
+/// registered yet and a strong enough password. Lets a caller refuse a typo
+/// before it spends a step-up.
+pub(crate) async fn check_new_user(pool: &SqlitePool, email: &str, password: &str) -> Result<()> {
+    let email = email.trim();
+    if !email.contains('@') || email.len() > 254 {
+        return Err(anyhow!("invalid e-mail"));
+    }
+    check_password_strength(password)?;
+    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE lower(email) = lower(?)")
+        .bind(email)
+        .fetch_one(pool)
+        .await?;
+    if exists {
+        return Err(anyhow!("e-mail already registered"));
+    }
+    Ok(())
 }
 
 /// Lists every user with storage usage and quota override.
@@ -672,6 +828,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_after_factor_needs_user_and_factor() {
+        let pool = test_pool().await;
+        let user = create_user(&pool, "f@test.com", "long-password-1", Role::User).await.unwrap();
+        let old = create_session(&pool, &user.id).await.unwrap();
+
+        // No factor (e.g. an admin reset raced the login): no session.
+        let err = create_session_with_factor(&pool, &user.id, true).await.unwrap_err();
+        assert_eq!(err.to_string(), "user not found");
+        assert!(validate_session(&pool, &old.token).await.is_ok(), "rolled back");
+        assert!(create_session_with_factor(&pool, "gone", false).await.is_err());
+
+        sqlx::query("INSERT INTO user_totp (user_id, secret, confirmed_at) VALUES (?, 'X', 'now')")
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let kept = create_session_with_factor(&pool, &user.id, false).await.unwrap();
+        assert!(validate_session(&pool, &old.token).await.is_ok());
+        let fresh = create_session_with_factor(&pool, &user.id, true).await.unwrap();
+        assert!(validate_session(&pool, &fresh.token).await.is_ok());
+        assert!(validate_session(&pool, &old.token).await.is_err(), "others revoked");
+        assert!(validate_session(&pool, &kept.token).await.is_err(), "others revoked");
+    }
+
+    #[tokio::test]
     async fn test_invalid_credentials() {
         let pool = test_pool().await;
         seed_admin_if_empty(&pool, "admin@bifrost.local", None).await.unwrap();
@@ -759,5 +940,30 @@ mod tests {
         assert!(!login_allowed(&h));
         // No proxy header: left to the per-e-mail lockout.
         assert!(login_allowed(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn passkey_starts_have_their_own_looser_limit() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.77"));
+        for _ in 0..MAX_PASSKEY_STARTS_PER_IP {
+            assert!(passkey_start_allowed(&h));
+        }
+        assert!(!passkey_start_allowed(&h));
+        // Separate bucket: the password login from that IP is untouched.
+        assert!(login_allowed(&h));
+    }
+
+    #[test]
+    fn passkey_starts_without_ip_share_one_bucket() {
+        use axum::http::HeaderMap;
+        let limiter = RateLimiter::new(MAX_PASSKEY_STARTS_PER_IP, IP_WINDOW);
+        let none = HeaderMap::new();
+        for _ in 0..MAX_PASSKEY_STARTS_PER_IP {
+            assert!(allow_passkey_start(&limiter, &none));
+        }
+        // IP-less requests do not bypass the limit.
+        assert!(!allow_passkey_start(&limiter, &none));
     }
 }

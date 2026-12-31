@@ -1,10 +1,11 @@
 //! Account and server settings.
 //!
-//! * Every signed-in user: change own password.
+//! * Every signed-in user: change own password and manage second factors.
 //! * Admins: manage users (create, delete, reset password, quota) and the
 //!   runtime storage defaults. Other server settings are read-only here —
 //!   they come from `bifrost.toml` / environment variables. Credentials are
-//!   never shown or stored in the database.
+//!   never shown or stored in the database. Admins also require 2FA per role
+//!   and reset another user's factors.
 //!
 //! The server enforces all of this; hiding sections is only UX.
 
@@ -14,10 +15,14 @@ use dioxus::prelude::*;
 
 use crate::api::{
     change_password, clear_r2, clear_turn, create_user, delete_user, get_app_config,
-    get_integrations, get_session_user, list_users, reset_user_password, save_r2, save_turn,
-    set_app_config, set_user_quota,
+    get_integrations, get_security_status, get_session_user, list_users, reset_user_2fa,
+    reset_user_password, save_r2, save_turn, set_app_config, set_mfa_required, set_user_quota,
 };
-use crate::models::{IntegrationSource, Role};
+use crate::components::step_up::{use_step_up_provider, StepUp, StepUpDialog, DIALOG, OVERLAY};
+use crate::components::two_factor::{clean_error, LINK, TEXT};
+use crate::models::{IntegrationSource, Role, SecurityStatus};
+
+use super::security::SecuritySection;
 
 // Config key constants (mirrors server::config::keys — duplicated here to
 // avoid importing server-only code into the WASM build)
@@ -204,7 +209,13 @@ const SECTIONS: &[Section] = &[
 #[component]
 pub fn Settings() -> Element {
     let me = use_resource(get_session_user);
+    let security = use_resource(get_security_status);
+    use_step_up_provider();
     let is_admin = matches!(me.read().as_ref(), Some(Ok(u)) if u.role == Role::Admin);
+    let (my_id, my_email) = match me.read().as_ref() {
+        Some(Ok(u)) => (u.id.clone(), u.email.clone()),
+        _ => Default::default(),
+    };
 
     rsx! {
         div { class: "page-wrapper",
@@ -224,39 +235,38 @@ pub fn Settings() -> Element {
                     }
                 }
 
-                AccountSection {}
+                AccountSection { email: my_email.clone() }
+                SecuritySection { email: my_email.clone(), security }
 
                 if is_admin {
-                    UsersSection {}
+                    MfaPolicySection { security }
+                    UsersSection { my_id }
                     IntegrationsSection {}
                     ServerConfigSections {}
                 }
             }
+            StepUpDialog { email: my_email }
         }
     }
 }
 
 // ── Shared bits ───────────────────────────────────────────────────────────────
 
-const CARD: &str = "bg-[var(--surface)] border border-[var(--border)] rounded-lg p-6 flex flex-col gap-5 hover:border-[var(--border-lit)] transition-colors";
-const H2: &str = "text-[0.82rem] font-medium tracking-[0.18em] uppercase text-[var(--text-bright)]";
-const INPUT: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
-const BTN: &str = "bg-[var(--accent-dim)] border border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50";
-const BTN_DANGER: &str = "border border-[var(--error)] text-[var(--error)] text-[0.68rem] tracking-[0.12em] uppercase px-3 py-[0.3rem] rounded cursor-pointer hover:bg-[var(--error-dim)] transition-all";
-const LABEL: &str = "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--text-muted)]";
+pub(super) const CARD: &str = "bg-[var(--surface)] border border-[var(--border)] rounded-lg p-6 flex flex-col gap-5 hover:border-[var(--border-lit)] transition-colors";
+pub(super) const H2: &str = "text-[0.82rem] font-medium tracking-[0.18em] uppercase text-[var(--text-bright)]";
+pub(super) const INPUT: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
+pub(super) const BTN: &str = "bg-[var(--accent-dim)] border border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50";
+const BTN_OFF: &str = "border border-[var(--border)] text-[var(--text-muted)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:border-[var(--accent)] transition-all disabled:opacity-50";
+pub(super) const BTN_DANGER: &str = "border border-[var(--error)] text-[var(--error)] text-[0.68rem] tracking-[0.12em] uppercase px-3 py-[0.3rem] rounded cursor-pointer hover:bg-[var(--error-dim)] transition-all";
+pub(super) const LABEL: &str = "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--text-muted)]";
 
 /// Strips the transport prefixes from a server-function error.
 fn clean_err(e: impl std::fmt::Display) -> String {
-    let raw = e.to_string();
-    raw.strip_prefix("error running server function: ")
-        .or_else(|| raw.strip_prefix("ServerFnError: "))
-        .unwrap_or(&raw)
-        .trim_end_matches(" (details: None)")
-        .to_owned()
+    clean_error(&e.to_string())
 }
 
 #[component]
-fn Status(state: Option<Result<String, String>>) -> Element {
+pub(super) fn Status(state: Option<Result<String, String>>) -> Element {
     rsx! {
         div { class: "text-[0.75rem]", role: "status",
             match state {
@@ -271,7 +281,7 @@ fn Status(state: Option<Result<String, String>>) -> Element {
 // ── Account: change own password ──────────────────────────────────────────────
 
 #[component]
-fn AccountSection() -> Element {
+fn AccountSection(email: String) -> Element {
     let mut current = use_signal(String::new);
     let mut new = use_signal(String::new);
     let mut confirm = use_signal(String::new);
@@ -300,6 +310,17 @@ fn AccountSection() -> Element {
     rsx! {
         form { class: CARD, onsubmit: submit,
             h2 { class: H2, "Change password" }
+            // Tells password managers which account's password this changes.
+            input {
+                class: "sr-only",
+                r#type: "text",
+                name: "username",
+                autocomplete: "username",
+                tabindex: "-1",
+                aria_hidden: "true",
+                readonly: true,
+                value: "{email}",
+            }
             div { class: "flex flex-col gap-[0.45rem]",
                 label { class: LABEL, r#for: "pw-current", "Current password" }
                 input { id: "pw-current", class: INPUT, r#type: "password", autocomplete: "current-password",
@@ -323,21 +344,98 @@ fn AccountSection() -> Element {
     }
 }
 
+// ── 2FA requirement (admin) ───────────────────────────────────────────────────
+
+#[component]
+fn MfaPolicySection(security: Resource<Result<SecurityStatus, ServerFnError>>) -> Element {
+    let step_up = use_context::<StepUp>();
+    let mut config = use_resource(get_app_config);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+    let mut busy = use_signal(|| false);
+
+    let toggle = move |(guests, on): (bool, bool)| {
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
+        state.set(None);
+        spawn(async move {
+            if let Some(result) = step_up.run(|| set_mfa_required(guests, on)).await {
+                state.set(Some(result.map(|()| "Salvo".to_owned())));
+                config.restart();
+                security.restart();
+            }
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: CARD,
+            h2 { class: H2, "Exigência de 2FA" }
+            p { class: TEXT, "Ao ligar, quem for afetado e não tiver um segundo fator é desconectado." }
+
+            match config.read().as_ref() {
+                None => rsx! { span { class: TEXT, "Carregando…" } },
+                Some(Err(e)) => rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{clean_err(e)}" } },
+                Some(Ok(rows)) => {
+                    // A missing key means off.
+                    let on = |key: &str| rows.iter().any(|r| r.key == key && r.value == "true");
+                    rsx! {
+                        for (guests, label, on) in [
+                            (false, "Exigir 2FA para usuários e admins", on("require_2fa")),
+                            (true, "Exigir 2FA para convidados", on("require_2fa_guests")),
+                        ] {
+                            div { key: "{guests}", class: "flex items-center justify-between gap-3",
+                                span { class: "text-[0.85rem] text-[var(--text)]", "{label}" }
+                                button {
+                                    class: if on { "{BTN} shrink-0" } else { "{BTN_OFF} shrink-0" },
+                                    r#type: "button",
+                                    role: "switch",
+                                    aria_checked: "{on}",
+                                    aria_label: label,
+                                    disabled: busy(),
+                                    onclick: {
+                                        let mut toggle = toggle;
+                                        move |_| toggle((guests, !on))
+                                    },
+                                    if on { "Ligado" } else { "Desligado" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Status { state: state() }
+        }
+    }
+}
+
 // ── Users (admin) ─────────────────────────────────────────────────────────────
 
 #[component]
-fn UsersSection() -> Element {
+fn UsersSection(my_id: String) -> Element {
+    let step_up = use_context::<StepUp>();
     let mut users = use_resource(list_users);
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut admin = use_signal(|| false);
     let mut state = use_signal(|| Option::<Result<String, String>>::None);
+    // One request at a time, so a double submit opens one step-up dialog.
+    let mut busy = use_signal(|| false);
 
     let create = move |evt: Event<FormData>| {
         evt.prevent_default();
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
         let (e, p, a) = (email.read().clone(), password.read().clone(), *admin.read());
         spawn(async move {
-            match create_user(e, p, a).await {
+            let result = step_up.run(|| create_user(e.clone(), p.clone(), a)).await;
+            busy.set(false);
+            let Some(result) = result else { return };
+            match result {
                 Ok(u) => {
                     email.set(String::new());
                     password.set(String::new());
@@ -345,7 +443,7 @@ fn UsersSection() -> Element {
                     state.set(Some(Ok(format!("Created {}", u.email))));
                     users.restart();
                 }
-                Err(e) => state.set(Some(Err(clean_err(e)))),
+                Err(e) => state.set(Some(Err(e))),
             }
         });
     };
@@ -360,7 +458,7 @@ fn UsersSection() -> Element {
                 Some(Ok(list)) => rsx! {
                     div { class: "flex flex-col divide-y divide-[var(--border)]",
                         for u in list.clone() {
-                            UserRow { key: "{u.id}", user: u, on_change: move |msg: Result<String, String>| {
+                            UserRow { key: "{u.id}", own: u.id == my_id, user: u, on_change: move |msg: Result<String, String>| {
                                 state.set(Some(msg));
                                 users.restart();
                             } }
@@ -381,7 +479,7 @@ fn UsersSection() -> Element {
                 }
                 div { class: "flex items-center justify-between",
                     Status { state: state.read().clone() }
-                    button { class: BTN, r#type: "submit", "Create user" }
+                    button { class: BTN, r#type: "submit", disabled: busy(), "Create user" }
                 }
             }
         }
@@ -389,7 +487,16 @@ fn UsersSection() -> Element {
 }
 
 #[component]
-fn UserRow(user: crate::models::UserSummary, on_change: EventHandler<Result<String, String>>) -> Element {
+fn UserRow(
+    user: crate::models::UserSummary,
+    /// The signed-in admin's own row.
+    own: bool,
+    on_change: EventHandler<Result<String, String>>,
+) -> Element {
+    let step_up = use_context::<StepUp>();
+    let mut confirm_reset = use_signal(|| false);
+    // Shared by the two step-up actions of this row.
+    let mut busy = use_signal(|| false);
     let mut new_pw = use_signal(String::new);
     let mut quota = use_signal(|| match user.quota_bytes {
         None => String::new(),
@@ -404,6 +511,8 @@ fn UserRow(user: crate::models::UserSummary, on_change: EventHandler<Result<Stri
     let email_del = user.email.clone();
     let id_pw = id.clone();
     let id_q = id.clone();
+    let id_2fa = id.clone();
+    let email_2fa = user.email.clone();
 
     rsx! {
         div { class: "flex flex-col gap-2 py-3",
@@ -412,28 +521,72 @@ fn UserRow(user: crate::models::UserSummary, on_change: EventHandler<Result<Stri
                     span { class: "text-[0.85rem] text-[var(--text-bright)]", "{user.email}" }
                     span { class: "text-[0.7rem] text-[var(--text-muted)]", "{role} · using {used}" }
                 }
-                button { class: BTN_DANGER, r#type: "button",
-                    onclick: move |_| {
-                        let id = id_del.clone();
-                        let email = email_del.clone();
-                        spawn(async move {
-                            on_change.call(delete_user(id).await.map(|_| format!("Deleted {email}")).map_err(clean_err));
-                        });
-                    },
-                    "Delete"
+                div { class: "flex gap-2",
+                    if !own {
+                        button { class: BTN_DANGER, r#type: "button", disabled: busy(),
+                            onclick: move |_| confirm_reset.set(true),
+                            "Zerar 2FA"
+                        }
+                    }
+                    button { class: BTN_DANGER, r#type: "button",
+                        onclick: move |_| {
+                            let id = id_del.clone();
+                            let email = email_del.clone();
+                            spawn(async move {
+                                on_change.call(delete_user(id).await.map(|_| format!("Deleted {email}")).map_err(clean_err));
+                            });
+                        },
+                        "Delete"
+                    }
+                }
+            }
+            if confirm_reset() {
+                div { class: OVERLAY,
+                    div { class: DIALOG, role: "dialog", aria_modal: "true", aria_label: "Zerar 2FA",
+                        p { class: TEXT,
+                            "Zerar o 2FA de {user.email}? O app autenticador, as passkeys e os códigos de recuperação são removidos e a pessoa é desconectada."
+                        }
+                        button { class: BTN_DANGER, r#type: "button",
+                            onclick: move |_| {
+                                confirm_reset.set(false);
+                                if *busy.peek() {
+                                    return;
+                                }
+                                busy.set(true);
+                                let id = id_2fa.clone();
+                                let email = email_2fa.clone();
+                                spawn(async move {
+                                    let result = step_up.run(|| reset_user_2fa(id.clone())).await;
+                                    busy.set(false);
+                                    if let Some(result) = result {
+                                        on_change.call(result.map(|()| format!("2FA de {email} zerado")));
+                                    }
+                                });
+                            },
+                            "Zerar 2FA"
+                        }
+                        button { class: LINK, r#type: "button", onclick: move |_| confirm_reset.set(false), "Cancelar" }
+                    }
                 }
             }
             div { class: "flex gap-2",
                 input { class: INPUT, r#type: "password", placeholder: "new password", autocomplete: "new-password",
                     value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
-                button { class: BTN, r#type: "button",
+                button { class: BTN, r#type: "button", disabled: busy(),
                     onclick: move |_| {
+                        if *busy.peek() {
+                            return;
+                        }
+                        busy.set(true);
                         let id = id_pw.clone();
                         let pw = new_pw.read().clone();
                         spawn(async move {
-                            let res = reset_user_password(id, pw).await;
+                            let call = || reset_user_password(id.clone(), pw.clone());
+                            let res = step_up.run(call).await;
+                            busy.set(false);
+                            let Some(res) = res else { return };
                             if res.is_ok() { new_pw.set(String::new()); }
-                            on_change.call(res.map(|_| "Password reset".to_owned()).map_err(clean_err));
+                            on_change.call(res.map(|()| "Password reset".to_owned()));
                         });
                     },
                     "Reset"

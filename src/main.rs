@@ -11,6 +11,8 @@
 //! * `GET  /api/ice-config?session=`  — STUN/TURN servers for a P2P session
 //! * `GET  /ws/signal/:session_id`    — WebRTC signaling WebSocket
 //! * `GET  /healthz`                  — liveness/readiness probe
+//! * `GET  /.well-known/change-password`, `/.well-known/passkey-endpoints`
+//!   (public, for password managers)
 //!
 //! Dioxus server functions (`get_file_info`, `generate_share_link`,
 //! `create_p2p_session`) are available via the fullstack runtime on the
@@ -50,6 +52,17 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            // `bifrost reset-2fa <email>`: way back in for a user who lost their factors.
+            Some("reset-2fa") => {
+                let Some(email) = args.get(2) else {
+                    eprintln!("usage: bifrost reset-2fa <email>");
+                    std::process::exit(2);
+                };
+                if let Err(e) = runtime.block_on(run_reset_2fa(email)) {
+                    eprintln!("reset-2fa failed: {e}");
+                    std::process::exit(1);
+                }
+            }
             _ => runtime.block_on(run_server()),
         }
     }
@@ -60,20 +73,48 @@ fn main() {
     }
 }
 
-// ── Backup ────────────────────────────────────────────────────────────────────
+// ── CLI subcommands ───────────────────────────────────────────────────────────
+
+/// What every subcommand needs: the configured database, its key and its URL.
+#[cfg(feature = "server")]
+struct CliDb {
+    pool: sqlx::SqlitePool,
+    key: String,
+    url: String,
+}
 
 #[cfg(feature = "server")]
-async fn run_backup(dest: &str) -> anyhow::Result<()> {
+async fn open_cli_db() -> anyhow::Result<CliDb> {
     let _ = dotenvy::dotenv();
     let cfg = server::config::BifrostConfig::load();
     let key = cfg
         .database
         .key
-        .as_deref()
         .ok_or_else(|| anyhow::anyhow!("BIFROST_DB_KEY is not set"))?;
-    let pool = server::db::init_db(&cfg.database.url, key).await?;
-    server::db::backup_to(&pool, std::path::Path::new(dest), key).await?;
+    let url = cfg.database.url;
+    let pool = server::db::init_db(&url, &key).await?;
+    Ok(CliDb { pool, key, url })
+}
+
+#[cfg(feature = "server")]
+async fn run_backup(dest: &str) -> anyhow::Result<()> {
+    let db = open_cli_db().await?;
+    server::db::backup_to(&db.pool, std::path::Path::new(dest), &db.key).await?;
     println!("encrypted backup written to {dest} (same BIFROST_DB_KEY)");
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+async fn run_reset_2fa(email: &str) -> anyhow::Result<()> {
+    let db = open_cli_db().await?;
+    // The URL tells a wrong working directory (a new, empty DB) from a typo.
+    server::mfa_policy::reset_by_email(&db.pool, email)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "user not found" => anyhow::anyhow!("user not found: {email} (database: {})", db.url),
+            _ => e,
+        })?;
+    println!("2FA reset for {email}; sessions revoked");
     Ok(())
 }
 
@@ -243,6 +284,7 @@ async fn run_server() {
     let router = Router::new()
         .serve_dioxus_application(ServeConfig::new(), App)
         .merge(api_router)
+        .merge(server::well_known::router(&cfg.server.base_url))
         .layer(axum::middleware::from_fn_with_state(csrf, server::csrf::csrf_guard));
 
     // `fullstack_address_or_localhost` reads IP/PORT set by `dx serve`.

@@ -22,11 +22,14 @@ use tower::ServiceExt;
 use bifrost::models::Role;
 use bifrost::server::{
     auth,
+    challenges,
     config::StorageAppConfig,
+    csrf,
     db::test_pool,
     download::{download_handler, health_handler, share_link_handler},
     storage::{BackendKind, LocalStorage, StorageRouter},
     upload::{insert_test_file, upload_handler, AppState},
+    well_known,
 };
 
 /// Upload cap used by the test app.
@@ -317,6 +320,26 @@ async fn download_without_session_is_refused() {
 }
 
 #[tokio::test]
+async fn download_with_only_mfa_cookie_is_refused() {
+    let (app, db, router, _dir) = setup().await;
+    let user = auth::create_user(&db, "halfway_f@example.com", "correct-horse-battery", Role::User)
+        .await
+        .unwrap();
+    let id = "aaaaaaaa-bb00-0000-0000-000000000012";
+    insert_test_file(&db, id, "secret.pdf", 7).await;
+    set_owner(&db, id, "halfway_f@example.com").await;
+    router.backend_for(BackendKind::Local).unwrap().put(id, Bytes::from("x")).await.unwrap();
+
+    // A pending second-factor challenge of the owner is not a session.
+    let challenge = challenges::create(&db, challenges::ChallengeKind::Mfa, Some(&user.id), "{}")
+        .await
+        .unwrap();
+    let cookie = format!("{}={challenge}", challenges::MFA_COOKIE);
+    let resp = app.oneshot(get_request(&format!("/f/{id}"), Some(&cookie))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn share_link_without_session_is_refused() {
     let (app, db, _router, _dir) = setup().await;
     let file_id = "aaaaaaaa-bb00-0000-0000-000000000011";
@@ -407,6 +430,21 @@ async fn share_token_grants_download_to_other_signed_in_users() {
 }
 
 // ── Upload handler ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn upload_with_only_mfa_cookie_is_refused() {
+    let (app, db, _router, _dir) = setup().await;
+    let user = auth::create_user(&db, "halfway_u@example.com", "correct-horse-battery", Role::User)
+        .await
+        .unwrap();
+    let challenge = challenges::create(&db, challenges::ChallengeKind::Mfa, Some(&user.id), "{}")
+        .await
+        .unwrap();
+    let cookie = format!("{}={challenge}", challenges::MFA_COOKIE);
+    let (ct, body) = make_multipart("hello.txt", "text/plain", b"hello world");
+    let resp = app.oneshot(upload_request(Some(&cookie), &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
 
 #[tokio::test]
 async fn upload_without_session_returns_401() {
@@ -516,4 +554,43 @@ async fn healthz_returns_ok() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ── /.well-known (password managers) ─────────────────────────────────────────
+
+/// The well-known routes behind the CSRF guard, as `main` mounts them.
+fn well_known_app(base_url: &str) -> Router {
+    well_known::router(base_url).layer(axum::middleware::from_fn_with_state(
+        csrf::CsrfConfig::from_base_url(base_url),
+        csrf::csrf_guard,
+    ))
+}
+
+#[tokio::test]
+async fn well_known_change_password_redirects() {
+    let resp = well_known_app("http://localhost:8080")
+        .oneshot(get_request("/.well-known/change-password", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()["location"], "/settings");
+}
+
+#[tokio::test]
+async fn passkey_endpoints_json_has_no_double_slash() {
+    let resp = well_known_app("http://localhost:8080/")
+        .oneshot(get_request("/.well-known/passkey-endpoints", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "enroll": "http://localhost:8080/settings",
+            "manage": "http://localhost:8080/settings",
+        })
+    );
 }
