@@ -8,6 +8,7 @@
 //! | [`db`] | SQLite pool initialisation and migrations |
 //! | [`storage`] | Pluggable file storage backends |
 //! | [`upload`] | Multipart upload handler + share-link generator |
+//! | [`chunked`] | Chunked uploads (files over 32 MiB, Cloudflare's 100 MB cap) |
 //! | [`download`] | File download + share-link resolution |
 //! | [`sessions`] | P2P session CRUD |
 //! | [`signaling`] | WebRTC signaling relay over WebSocket |
@@ -23,6 +24,7 @@
 
 pub mod auth;
 pub mod challenges;
+pub mod chunked;
 pub mod cleanup;
 pub mod config;
 pub mod csrf;

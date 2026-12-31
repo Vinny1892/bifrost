@@ -1,8 +1,9 @@
 //! File uploader component.
 //!
 //! Renders a drag-and-drop / click-to-browse file input. When the user selects
-//! files, they are streamed to `POST /api/upload` with `XMLHttpRequest` (for
-//! progress). The session cookie goes along automatically.
+//! files, they are sent with `XMLHttpRequest` (for progress): one
+//! `POST /api/upload` up to 32 MiB, in chunks through `/api/upload/chunked`
+//! above that. The session cookie goes along automatically.
 
 use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
@@ -17,34 +18,79 @@ pub struct FileUploaderProps {
     pub on_uploaded: EventHandler<UploadResponse>,
 }
 
-/// Uploads every file in `files` (a `FileList` or array) to `/api/upload`
-/// with XHR (for progress) and reports back through `dioxus.send`:
+/// Uploads every file in `files` (a `FileList` or array) with XHR (for
+/// progress) and reports back through `dioxus.send`:
 /// `{progress: 0..100}`, `{ok: UploadResponse}`, `{error: "..."}`,
 /// `{auth: true}` (session gone) and finally `"done"`.
+///
+/// Files up to 32 MiB go in one `POST /api/upload`. Bigger ones go in chunks
+/// (`/api/upload/chunked`, see `server::chunked`), because Cloudflare refuses
+/// any request over 100 MB: chunks are sent in order, each retried up to 3
+/// times with a growing wait, and on failure the upload is aborted.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const UPLOAD_JS: &str = r#"
 window.bifrostUpload = window.bifrostUpload || function (files, send) {
-  const one = (file) => new Promise((resolve) => {
+  const SINGLE_MAX = 32 * 1024 * 1024;
+  const RETRIES = 3;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // One XHR; resolves {status, text} (status 0 = network error).
+  const request = (method, url, body, type, onprogress) => new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
+    xhr.open(method, url);
+    if (type) xhr.setRequestHeader("Content-Type", type);
+    if (onprogress) xhr.upload.onprogress = (e) => { if (e.lengthComputable) onprogress(e.loaded); };
+    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText });
+    xhr.onerror = () => resolve({ status: 0, text: "" });
+    xhr.send(body);
+  });
+  const fail = (file, r) => {
+    if (r.status === 401) send({ auth: true });
+    else send({ error: `${file.name}: ${r.status === 0 ? "network error" : (r.text || ("upload failed (" + r.status + ")"))}` });
+  };
+  const finish = (file, r) => {
+    if (r.status !== 200) return fail(file, r);
+    try { send({ ok: JSON.parse(r.text) }); } catch { send({ error: "Invalid server response" }); }
+  };
+  const percent = (done, total) => send({ progress: total ? Math.round((done / total) * 100) : 100 });
+
+  const single = async (file) => {
     const fd = new FormData();
     fd.append("file", file);
-    xhr.open("POST", "/api/upload");
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) send({ progress: Math.round((e.loaded / e.total) * 100) });
-    };
-    xhr.onload = () => {
-      if (xhr.status === 200) {
-        try { send({ ok: JSON.parse(xhr.responseText) }); } catch { send({ error: "Invalid server response" }); }
-      } else if (xhr.status === 401) {
-        send({ auth: true });
-      } else {
-        send({ error: `${file.name}: ${xhr.responseText || ("upload failed (" + xhr.status + ")")}` });
+    finish(file, await request("POST", "/api/upload", fd, null, (n) => percent(n, file.size)));
+  };
+
+  const chunked = async (file) => {
+    const start = await request("POST", "/api/upload/chunked",
+      JSON.stringify({ filename: file.name, size: file.size, content_type: file.type || null }),
+      "application/json");
+    if (start.status !== 200) return fail(file, start);
+    let init;
+    try { init = JSON.parse(start.text); } catch { return send({ error: "Invalid server response" }); }
+    const base = `/api/upload/chunked/${init.upload_id}`;
+    const count = Math.ceil(file.size / init.chunk_size);
+    for (let i = 0; i < count; i++) {
+      const offset = i * init.chunk_size;
+      const blob = file.slice(offset, Math.min(offset + init.chunk_size, file.size));
+      let r;
+      for (let attempt = 0; attempt <= RETRIES; attempt++) {
+        if (attempt > 0) await sleep(1000 * 2 ** (attempt - 1));
+        r = await request("PUT", `${base}/${i}`, blob, "application/octet-stream",
+          (n) => percent(offset + n, file.size));
+        // Only a broken connection, a cut-off chunk, a proxy rate limit or a
+        // server hiccup is retried.
+        if (!(r.status === 0 || r.status === 400 || r.status === 429 || r.status >= 500)) break;
       }
-      resolve();
-    };
-    xhr.onerror = () => { send({ error: `${file.name}: network error` }); resolve(); };
-    xhr.send(fd);
-  });
+      if (r.status !== 200) {
+        request("DELETE", base);
+        return fail(file, r);
+      }
+    }
+    const done = await request("POST", `${base}/complete`);
+    if (done.status !== 200) request("DELETE", base);
+    finish(file, done);
+  };
+
+  const one = (file) => (file.size > SINGLE_MAX ? chunked(file) : single(file));
   return (async () => { for (const f of files) await one(f); send("done"); })();
 };
 "#;

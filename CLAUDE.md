@@ -52,7 +52,7 @@ src/
   server/          — server-only modules (cfg(not(target_arch = "wasm32")))
     config.rs      — BifrostConfig: loads bifrost.toml + env-var overrides
     db.rs          — SQLite pool init + global pool accessor
-    storage/       — StorageBackend trait, LocalStorage, S3Storage, StorageRouter
+    storage/       — StorageBackend trait (+ UploadWriter for chunks), LocalStorage, S3Storage, StorageRouter
     auth.rs        — Argon2, login lockout, session cookie, users, password change
     challenges.rs  — short-lived 2FA/passkey challenges (bifrost_mfa cookie, step-up), single use
     totp.rs        — TOTP (RFC 6238), recovery codes, per-user lock, "has a factor?"
@@ -60,12 +60,13 @@ src/
     mfa_policy.rs  — who must use 2FA, factor removal rules, admin / CLI reset
     well_known.rs  — /.well-known/change-password and passkey-endpoints
     upload.rs      — POST /api/upload (streaming, auth, size/quota limits)
+    chunked.rs     — /api/upload/chunked: in-memory sessions, chunk PUTs, complete/abort
     download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
     ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
     integrations.rs — R2/TURN set in Settings: load, test, save (encrypted DB), live reload
     sessions.rs    — P2P session CRUD (create, get, close, purge)
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
-    cleanup.rs     — background task: purge expired files & sessions hourly
+    cleanup.rs     — background task: purge expired files & sessions hourly; idle chunked uploads every 5 min
 migrations/        — sqlx SQL migrations (applied automatically at startup)
   0005_two_factor.sql, 0006_totp_pending_binding.sql — 2FA (TOTP, recovery codes, passkeys, challenges)
 assets/

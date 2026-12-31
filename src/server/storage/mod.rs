@@ -78,4 +78,30 @@ pub trait StorageBackend: Send + Sync {
     ///
     /// This is a no-op (returns `Ok`) if the key does not exist.
     async fn delete(&self, key: &str) -> Result<(), StorageError>;
+
+    /// Starts an object under `key` that is written one chunk at a time
+    /// (chunked uploads). Nothing is visible under `key` until
+    /// [`UploadWriter::finish`] succeeds.
+    async fn begin_upload(&self, key: &str) -> Result<Box<dyn UploadWriter>, StorageError>;
+}
+
+/// An object being written chunk by chunk, from [`StorageBackend::begin_upload`].
+///
+/// Exactly one of [`finish`](UploadWriter::finish) or
+/// [`abort`](UploadWriter::abort) must end it; dropping it without either
+/// can leave a temporary file or an open multipart upload behind.
+#[async_trait]
+pub trait UploadWriter: Send {
+    /// Appends every byte of `chunk` and returns how many there were.
+    ///
+    /// All or nothing: when the stream fails midway (a broken connection),
+    /// the object is left exactly as before the call, so the same chunk can
+    /// be sent again.
+    async fn write_chunk(&mut self, chunk: ByteStream<'_>) -> Result<u64, StorageError>;
+
+    /// Makes the object visible under its key and returns its total size.
+    async fn finish(self: Box<Self>) -> Result<u64, StorageError>;
+
+    /// Throws away everything written so far.
+    async fn abort(self: Box<Self>) -> Result<(), StorageError>;
 }
