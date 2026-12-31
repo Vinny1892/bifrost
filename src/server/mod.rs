@@ -14,6 +14,7 @@
 //! | [`cleanup`] | Background task that deletes expired files/sessions |
 //! | [`auth`] | Passwords, sessions, session cookie, user management |
 //! | [`challenges`] | Short-lived 2FA and passkey challenges |
+//! | [`totp`] | TOTP codes, recovery codes and factor lookup |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 //! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
 
@@ -29,4 +30,5 @@ pub mod integrations;
 pub mod sessions;
 pub mod signaling;
 pub mod storage;
+pub mod totp;
 pub mod upload;
