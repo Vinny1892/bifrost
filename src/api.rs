@@ -503,6 +503,17 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
 
 // ── Passkeys ──────────────────────────────────────────────────────────────────
 
+/// The origin passkeys work on (that of `server.base_url`), or `""` when it has
+/// no domain name. Public: the login page hides passkeys on any other host.
+#[server]
+pub async fn passkey_origin() -> Result<String, ServerFnError> {
+    use crate::server::{config, passkeys};
+
+    Ok(passkeys::relying_party(&config::global().server.base_url)
+        .map(|(_, url)| url.origin().ascii_serialization())
+        .unwrap_or_default())
+}
+
 /// Starts a passwordless passkey login (conditional UI or the button). No
 /// session and no cookie: the challenge id travels in the body, so a pending
 /// second-factor or enrolment cookie is left alone. The options carry

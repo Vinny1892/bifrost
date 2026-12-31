@@ -447,7 +447,15 @@ async fn passkey_login_start_without_session_is_allowed(app: &Router) -> Passkey
     started
 }
 
+/// The login page asks, signed out, which origin passkeys work on.
+async fn passkey_origin_is_the_base_url_origin(app: &Router) {
+    let (status, text) = call(app, "passkey_origin", "{}", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(text, "\"http://localhost:8080\"");
+}
+
 async fn passkey_login_finish_with_garbage_is_401_not_500(app: &Router) {
+    passkey_origin_is_the_base_url_origin(app).await;
     let started = passkey_login_start_without_session_is_allowed(app).await;
     for credential in ["garbage", "{}", r#"{"id":"x","rawId":"x","type":"public-key"}"#] {
         let body = serde_json::json!({ "challenge_id": started.challenge_id, "credential": credential });

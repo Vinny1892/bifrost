@@ -3,6 +3,7 @@
 pub mod download;
 pub mod home;
 pub mod login;
+mod login_steps;
 pub mod receive;
 pub mod settings;
 

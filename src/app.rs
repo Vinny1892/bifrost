@@ -100,6 +100,7 @@ pub fn App() -> Element {
         document::Link { rel: "stylesheet", href: asset!("/assets/tailwind.css") }
         document::Script { "{THEME_INIT}" }
         document::Script { src: asset!("/assets/webrtc.js") }
+        document::Script { src: asset!("/assets/passkey.js") }
         Router::<Route> {}
     }
 }
