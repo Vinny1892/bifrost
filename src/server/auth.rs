@@ -392,10 +392,13 @@ pub(crate) async fn create_session_with_factor(
 ) -> Result<LoginResponse> {
     let mut tx = pool.begin().await?;
     if revoke_others {
-        sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        // A first factor: older sessions and any half-begun TOTP enrolment go.
+        for sql in [
+            "DELETE FROM user_sessions WHERE user_id = ?",
+            "DELETE FROM user_totp WHERE user_id = ? AND confirmed_at IS NULL",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
+        }
     }
     let resp = insert_session(&mut tx, user_id, true).await?;
     tx.commit().await?;
@@ -567,6 +570,21 @@ pub async fn change_password(
     Ok(())
 }
 
+/// The checks of [`reset_password`] that need no write: the password is
+/// strong enough and the user exists. Lets a caller refuse a typo before it
+/// spends a step-up.
+pub(crate) async fn check_password_reset(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+    check_password_strength(new)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Err(anyhow!("user not found"));
+    }
+    Ok(())
+}
+
 /// Admin action: sets a new password and signs the user out everywhere.
 pub async fn reset_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
     check_password_strength(new)?;
@@ -595,18 +613,7 @@ async fn set_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()>
 /// Creates a user. E-mails are unique, case-insensitively.
 pub async fn create_user(pool: &SqlitePool, email: &str, password: &str, role: Role) -> Result<UserInfo> {
     let email = email.trim();
-    if !email.contains('@') || email.len() > 254 {
-        return Err(anyhow!("invalid e-mail"));
-    }
-    check_password_strength(password)?;
-
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE lower(email) = lower(?)")
-        .bind(email)
-        .fetch_one(pool)
-        .await?;
-    if exists {
-        return Err(anyhow!("e-mail already registered"));
-    }
+    check_new_user(pool, email, password).await?;
 
     let hash = hash_password_bounded(password.to_owned()).await?;
     let id = Uuid::new_v4().to_string();
@@ -625,6 +632,25 @@ pub async fn create_user(pool: &SqlitePool, email: &str, password: &str, role: R
     .await?;
 
     Ok(UserInfo { id, email: email.to_owned(), role })
+}
+
+/// The checks of [`create_user`] that need no write: a plausible e-mail not
+/// registered yet and a strong enough password. Lets a caller refuse a typo
+/// before it spends a step-up.
+pub(crate) async fn check_new_user(pool: &SqlitePool, email: &str, password: &str) -> Result<()> {
+    let email = email.trim();
+    if !email.contains('@') || email.len() > 254 {
+        return Err(anyhow!("invalid e-mail"));
+    }
+    check_password_strength(password)?;
+    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM users WHERE lower(email) = lower(?)")
+        .bind(email)
+        .fetch_one(pool)
+        .await?;
+    if exists {
+        return Err(anyhow!("e-mail already registered"));
+    }
+    Ok(())
 }
 
 /// Lists every user with storage usage and quota override.

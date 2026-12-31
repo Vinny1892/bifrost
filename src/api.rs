@@ -216,6 +216,18 @@ mod guard {
         Err(unauthorized(super::NOT_AUTHENTICATED))
     }
 
+    /// A refused input (`400`, `404` for "user not found"); database errors
+    /// stay internal.
+    pub fn input_error(e: anyhow::Error) -> ServerFnError {
+        if e.downcast_ref::<sqlx::Error>().is_some() {
+            return internal(e);
+        }
+        match e.to_string().as_str() {
+            "user not found" => not_found("user not found"),
+            message => bad_request(message),
+        }
+    }
+
     /// `404 Not Found` with a message for the user.
     pub fn not_found(message: &str) -> ServerFnError {
         ServerFnError::ServerError {
@@ -384,11 +396,13 @@ pub async fn verify_second_factor(code: String) -> Result<LoginResponse, ServerF
 /// must enrol first (`Enroll` challenge cookie).
 #[server]
 pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
-    use crate::server::{db::global_pool, totp};
+    use crate::server::{challenges, db::global_pool, totp};
 
     let headers = guard::headers().await?;
     let pool = global_pool();
-    let (user_id, email) = match guard::enroller(&headers).await? {
+    // The pending secret is bound to what started it, and only a confirm
+    // from the same session (or the same Enroll challenge) turns it on.
+    let (user_id, email, binding) = match guard::enroller(&headers).await? {
         guard::Enroller::Session { user, token } => {
             // Answered before a step-up is spent on it.
             if totp::is_enabled(pool, &user.id).await.map_err(guard::internal)? {
@@ -397,7 +411,7 @@ pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
             // Adding to an existing factor needs a fresh step-up. The pending
             // secret it creates is the authorisation confirm relies on.
             guard::step_up_if_enrolled(&user.id, &token).await?;
-            (user.id, user.email)
+            (user.id, user.email, challenges::session_hash(&token))
         }
         guard::Enroller::Challenge(pending) => {
             // Only the password was proven: never add to an existing factor.
@@ -410,10 +424,10 @@ pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
                 .await
                 .map_err(guard::internal)?
                 .ok_or_else(|| guard::unauthorized(LOGIN_EXPIRED))?;
-            (pending.user_id, email)
+            (pending.user_id, email, challenges::session_hash(&pending.id))
         }
     };
-    let e = totp::begin(pool, &user_id, &email)
+    let e = totp::begin(pool, &user_id, &email, &binding)
         .await
         .map_err(|e| match e.to_string().as_str() {
             TOTP_ALREADY_ENABLED => guard::bad_request(TOTP_ALREADY_ENABLED),
@@ -437,11 +451,10 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
     let pool = global_pool();
     match guard::enroller(&headers).await? {
         guard::Enroller::Session { user, token } => {
-            // No step-up here: the pending secret exists only because
-            // enroll_totp_begin was allowed (first factor, or a step-up), and
-            // every session older than a first factor was signed out when it
-            // was added.
-            let recovery_codes = totp::confirm(pool, &user.id, &code)
+            // No step-up here: the pending secret is bound to this session
+            // and exists only because enroll_totp_begin allowed it (first
+            // factor, or a step-up); adding a first factor drops it.
+            let recovery_codes = totp::confirm(pool, &user.id, &code, &challenges::session_hash(&token))
                 .await
                 .map_err(|e| match e.to_string().as_str() {
                     "invalid code" => guard::unauthorized(INVALID_CODE),
@@ -457,7 +470,8 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
             if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
                 return Err(guard::unauthorized(LOGIN_EXPIRED));
             }
-            let recovery_codes = match totp::confirm(pool, &pending.user_id, &code).await {
+            let binding = challenges::session_hash(&pending.id);
+            let recovery_codes = match totp::confirm(pool, &pending.user_id, &code, &binding).await {
                 Ok(codes) => codes,
                 Err(e) if e.to_string() == "invalid code" => {
                     challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
@@ -622,7 +636,8 @@ pub async fn passkey_register_start() -> Result<PasskeyChallenge, ServerFnError>
             // Adding to an existing factor needs a fresh step-up; the
             // registration challenge it creates carries that authorisation.
             guard::step_up_if_enrolled(&user.id, &token).await?;
-            let (challenge_id, options) = passkeys::register_start(pool, &wa, &user)
+            let (challenge_id, options) =
+                passkeys::register_start(pool, &wa, &user, &challenges::session_hash(&token))
                 .await
                 .map_err(guard::internal)?;
             Ok(PasskeyChallenge { challenge_id, options })
@@ -676,7 +691,8 @@ pub async fn passkey_register_finish(
             // No step-up here: the registration challenge (bound to this
             // user) was only created after one, when a factor existed.
             let first = !totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)?;
-            passkeys::register_finish(pool, &wa, &user.id, &challenge_id, &name, &credential)
+            let session = challenges::session_hash(&token);
+            passkeys::register_finish(pool, &wa, &user.id, &session, &challenge_id, &name, &credential)
                 .await
                 .map_err(guard::passkey_error)?;
             if !first {
@@ -805,6 +821,10 @@ pub async fn step_up_passkey_start() -> Result<String, ServerFnError> {
     let (user, token) = guard::current_user().await?;
     let wa = guard::webauthn()?;
     let pool = global_pool();
+    // Checked first: no orphan step-up, and a pending one is not dropped.
+    if passkeys::list(pool, &user.id).await.map_err(guard::internal)?.is_empty() {
+        return Err(guard::bad_request(passkeys::NO_PASSKEYS));
+    }
     let id = challenges::step_up_begin(pool, &user.id, &token)
         .await
         .map_err(guard::internal)?;
@@ -991,12 +1011,17 @@ pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
 #[server]
 pub async fn create_user(email: String, password: String, admin: bool) -> Result<UserInfo, ServerFnError> {
     use crate::models::Role;
+    let pool = crate::server::db::global_pool();
     let (acting, token) = guard::require_admin_session().await?;
     if admin {
+        // A typo is refused before it spends the step-up.
+        crate::server::auth::check_new_user(pool, &email, &password)
+            .await
+            .map_err(guard::input_error)?;
         guard::step_up_if_enrolled(&acting.id, &token).await?;
     }
     let role = if admin { Role::Admin } else { Role::User };
-    crate::server::auth::create_user(crate::server::db::global_pool(), &email, &password, role)
+    crate::server::auth::create_user(pool, &email, &password, role)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
 }
@@ -1013,9 +1038,14 @@ pub async fn delete_user(user_id: String) -> Result<(), ServerFnError> {
 /// a second factor).
 #[server]
 pub async fn reset_user_password(user_id: String, new: String) -> Result<(), ServerFnError> {
+    let pool = crate::server::db::global_pool();
     let (acting, token) = guard::require_admin_session().await?;
+    // A typo or unknown user is refused before it spends the step-up.
+    crate::server::auth::check_password_reset(pool, &user_id, &new)
+        .await
+        .map_err(guard::input_error)?;
     guard::step_up_if_enrolled(&acting.id, &token).await?;
-    crate::server::auth::reset_password(crate::server::db::global_pool(), &user_id, &new)
+    crate::server::auth::reset_password(pool, &user_id, &new)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
 }

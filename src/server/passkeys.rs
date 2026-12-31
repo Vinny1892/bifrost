@@ -42,6 +42,8 @@ const MAX_NAME_CHARS: usize = 60;
 const REG_KEY: &str = "passkey_reg";
 /// Key of an authentication state inside a challenge's `state_json`.
 const AUTH_KEY: &str = "passkey_auth";
+/// Key of the session hash a Settings registration is bound to.
+const SESSION_KEY: &str = "session";
 
 fn failed() -> anyhow::Error {
     anyhow!(VERIFICATION_FAILED)
@@ -87,13 +89,15 @@ pub fn require_discoverable(ccr: &mut CreationChallengeResponse) -> Result<()> {
 // ── Registration ──────────────────────────────────────────────────────────────
 
 /// Starts adding a passkey for a signed-in user: a `PasskeyRegister`
-/// challenge bound to the user. Returns its id and the options JSON.
+/// challenge bound to the user and to their session (`session_hash`, the
+/// SHA-256 of its token). Returns its id and the options JSON.
 pub async fn register_start(
     pool: &SqlitePool,
     wa: &Webauthn,
     user: &UserInfo,
+    session_hash: &str,
 ) -> Result<(String, String)> {
-    start_registration(pool, wa, user, true).await
+    start_registration(pool, wa, user, session_hash, true).await
 }
 
 /// Like [`register_start`], but keeps the state in an existing challenge
@@ -112,12 +116,13 @@ pub async fn register_start_in(
 }
 
 /// Finishes [`register_start`]: uses up the challenge, checks it belongs to
-/// `user_id`, verifies the credential and stores the passkey. `name` is
-/// trimmed, at most 60 characters, `"Passkey"` when empty.
+/// `user_id` and the same session, verifies the credential and stores the
+/// passkey. `name` is trimmed, at most 60 characters, `"Passkey"` when empty.
 pub async fn register_finish(
     pool: &SqlitePool,
     wa: &Webauthn,
     user_id: &str,
+    session_hash: &str,
     challenge_id: &str,
     name: &str,
     credential_json: &str,
@@ -126,7 +131,9 @@ pub async fn register_finish(
     let challenge = challenges::take(pool, challenge_id, ChallengeKind::PasskeyRegister)
         .await
         .map_err(|_| failed())?;
-    if challenge.user_id.as_deref() != Some(user_id) {
+    if challenge.user_id.as_deref() != Some(user_id)
+        || state_field::<String>(&challenge.state_json, SESSION_KEY)? != session_hash
+    {
         return Err(failed());
     }
     let passkey = verify_registration(wa, &challenge.state_json, credential_json)?;
@@ -148,7 +155,9 @@ pub fn verify_registration(
 }
 
 /// Saves a verified passkey. A credential id that is already registered
-/// (to anyone) is a verification failure.
+/// (to anyone) is a verification failure. Any unconfirmed TOTP secret of the
+/// user is dropped with it: a secret begun before the user had a factor must
+/// not be confirmable once they have one.
 pub async fn store(
     pool: &SqlitePool,
     user_id: &str,
@@ -161,6 +170,7 @@ pub async fn store(
         created_at: now(),
         last_used_at: None,
     };
+    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO passkeys (id, user_id, name, passkey_json, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -169,10 +179,17 @@ pub async fn store(
     .bind(&info.name)
     .bind(serde_json::to_string(passkey)?)
     .bind(&info.created_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
     match inserted {
-        Ok(_) => Ok(info),
+        Ok(_) => {
+            sqlx::query("DELETE FROM user_totp WHERE user_id = ? AND confirmed_at IS NULL")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(info)
+        }
         // Duplicate credential id, or the user is gone.
         Err(sqlx::Error::Database(db))
             if db.is_unique_violation() || db.is_foreign_key_violation() =>
@@ -199,10 +216,11 @@ async fn start_registration(
     pool: &SqlitePool,
     wa: &Webauthn,
     user: &UserInfo,
+    session_hash: &str,
     discoverable: bool,
 ) -> Result<(String, String)> {
     let (options, state) = registration_options(pool, wa, user, discoverable).await?;
-    let state = serde_json::json!({ REG_KEY: state }).to_string();
+    let state = serde_json::json!({ REG_KEY: state, SESSION_KEY: session_hash }).to_string();
     let id =
         challenges::create(pool, ChallengeKind::PasskeyRegister, Some(&user.id), &state).await?;
     Ok((id, options))
@@ -534,11 +552,11 @@ mod tests {
         user: &UserInfo,
         name: &str,
     ) -> PasskeyInfo {
-        let (challenge_id, options) = start_registration(db, wa, user, false).await.unwrap();
+        let (challenge_id, options) = start_registration(db, wa, user, "s", false).await.unwrap();
         let ccr: CreationChallengeResponse = serde_json::from_str(&options).unwrap();
         let reg = auth.do_registration(origin(), ccr).unwrap();
         let credential = serde_json::to_string(&reg).unwrap();
-        register_finish(db, wa, &user.id, &challenge_id, name, &credential)
+        register_finish(db, wa, &user.id, "s", &challenge_id, name, &credential)
             .await
             .unwrap()
     }
@@ -599,7 +617,7 @@ mod tests {
         let mut auth = soft();
         let existing = soft_register(&db, &wa, &mut auth, &user, "old").await;
 
-        let (challenge_id, options) = register_start(&db, &wa, &user).await.unwrap();
+        let (challenge_id, options) = register_start(&db, &wa, &user, "s").await.unwrap();
         let c = challenges::get(&db, &challenge_id, ChallengeKind::PasskeyRegister)
             .await
             .unwrap();
@@ -709,21 +727,30 @@ mod tests {
         let a = add_user(&db, "a@x.com").await;
         let b = add_user(&db, "b@x.com").await;
         let mut auth = soft();
-        let (challenge_id, options) = start_registration(&db, &wa, &a, false).await.unwrap();
+        let (challenge_id, options) = start_registration(&db, &wa, &a, "s", false).await.unwrap();
         let reg = auth
             .do_registration(origin(), serde_json::from_str(&options).unwrap())
             .unwrap();
         let credential = serde_json::to_string(&reg).unwrap();
 
         // B cannot finish A's ceremony, and the attempt uses it up.
-        assert_failed(register_finish(&db, &wa, &b.id, &challenge_id, "", &credential).await);
-        assert_failed(register_finish(&db, &wa, &a.id, &challenge_id, "", &credential).await);
+        assert_failed(register_finish(&db, &wa, &b.id, "s", &challenge_id, "", &credential).await);
+        assert_failed(register_finish(&db, &wa, &a.id, "s", &challenge_id, "", &credential).await);
         assert!(list(&db, &a.id).await.unwrap().is_empty());
         assert!(list(&db, &b.id).await.unwrap().is_empty());
 
+        // Another session of the same user cannot finish it either.
+        let (challenge_id, options) = start_registration(&db, &wa, &a, "s", false).await.unwrap();
+        let reg = auth
+            .do_registration(origin(), serde_json::from_str(&options).unwrap())
+            .unwrap();
+        let credential = serde_json::to_string(&reg).unwrap();
+        assert_failed(register_finish(&db, &wa, &a.id, "other", &challenge_id, "", &credential).await);
+        assert!(list(&db, &a.id).await.unwrap().is_empty());
+
         // Garbage is a verification failure, not an internal error.
-        let (challenge_id, _) = register_start(&db, &wa, &a).await.unwrap();
-        assert_failed(register_finish(&db, &wa, &a.id, &challenge_id, "", "garbage").await);
+        let (challenge_id, _) = register_start(&db, &wa, &a, "s").await.unwrap();
+        assert_failed(register_finish(&db, &wa, &a.id, "s", &challenge_id, "", "garbage").await);
     }
 
     #[tokio::test]
@@ -808,6 +835,37 @@ mod tests {
             remove(&db, &a.id, Role::User, &key.id).await.unwrap_err().to_string(),
             "passkey not found"
         );
+    }
+
+    /// A TOTP secret begun before the first factor must not be confirmable
+    /// after a passkey became that factor, not even from the same session.
+    #[tokio::test]
+    async fn first_passkey_drops_a_pending_totp() {
+        let db = test_pool().await;
+        let wa = webauthn(BASE).unwrap();
+        let a = add_user(&db, "a@x.com").await;
+        let secret = super::super::totp::begin(&db, &a.id, &a.email, "s")
+            .await
+            .unwrap()
+            .secret_base32;
+        let mut auth = soft();
+        soft_register(&db, &wa, &mut auth, &a, "a1").await;
+
+        let code = totp_rs::TOTP::new(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            totp_rs::Secret::Encoded(secret).to_bytes().unwrap(),
+            None,
+            String::new(),
+        )
+        .unwrap()
+        .generate_current()
+        .unwrap();
+        let err = super::super::totp::confirm(&db, &a.id, &code, "s").await.unwrap_err();
+        assert_eq!(err.to_string(), "no totp enrollment pending");
+        assert!(!super::super::totp::is_enabled(&db, &a.id).await.unwrap());
     }
 
     #[tokio::test]

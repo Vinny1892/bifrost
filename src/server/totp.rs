@@ -53,9 +53,11 @@ pub struct TotpEnrollment {
     pub qr_png_base64: String,
 }
 
-/// Starts (or restarts) an enrolment: stores a fresh unconfirmed secret.
+/// Starts (or restarts) an enrolment: stores a fresh unconfirmed secret,
+/// bound to `binding` (SHA-256 of the session token, or of the `Enroll`
+/// challenge id): only [`confirm`] with the same binding turns it on.
 /// Fails with `"totp already enabled"` once a secret has been confirmed.
-pub async fn begin(pool: &SqlitePool, user_id: &str, email: &str) -> Result<TotpEnrollment> {
+pub async fn begin(pool: &SqlitePool, user_id: &str, email: &str, binding: &str) -> Result<TotpEnrollment> {
     let secret = Secret::generate_secret();
     let bytes = secret
         .to_bytes()
@@ -65,12 +67,14 @@ pub async fn begin(pool: &SqlitePool, user_id: &str, email: &str) -> Result<Totp
     let qr_png_base64 = totp.get_qr_base64().map_err(|e| anyhow!("totp qr: {e}"))?;
 
     let stored = sqlx::query(
-        "INSERT INTO user_totp (user_id, secret) VALUES (?, ?) \
-         ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret \
+        "INSERT INTO user_totp (user_id, secret, pending_binding) VALUES (?, ?, ?) \
+         ON CONFLICT (user_id) DO UPDATE SET secret = excluded.secret, \
+           pending_binding = excluded.pending_binding \
          WHERE confirmed_at IS NULL",
     )
     .bind(user_id)
     .bind(&secret_base32)
+    .bind(binding)
     .execute(pool)
     .await?;
     if stored.rows_affected() == 0 {
@@ -83,13 +87,16 @@ pub async fn begin(pool: &SqlitePool, user_id: &str, email: &str) -> Result<Totp
     })
 }
 
-/// Turns the pending secret on, given a current code from it. Returns the new
-/// recovery codes, or nothing if the user still has unused ones.
-pub async fn confirm(pool: &SqlitePool, user_id: &str, code: &str) -> Result<Vec<String>> {
+/// Turns the pending secret on, given a current code from it and the
+/// binding [`begin`] stored. Returns the new recovery codes, or nothing if the
+/// user still has unused ones.
+pub async fn confirm(pool: &SqlitePool, user_id: &str, code: &str, binding: &str) -> Result<Vec<String>> {
     let secret: String = sqlx::query_scalar(
-        "SELECT secret FROM user_totp WHERE user_id = ? AND confirmed_at IS NULL",
+        "SELECT secret FROM user_totp \
+         WHERE user_id = ? AND confirmed_at IS NULL AND pending_binding = ?",
     )
     .bind(user_id)
+    .bind(binding)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| anyhow!("no totp enrollment pending"))?;
@@ -101,7 +108,8 @@ pub async fn confirm(pool: &SqlitePool, user_id: &str, code: &str) -> Result<Vec
     // Matching on the secret: a concurrent `begin` must not get this code's
     // approval for a secret it was not generated from.
     let updated = sqlx::query(
-        "UPDATE user_totp SET confirmed_at = ?, last_step = ?, failed = 0, locked_until = NULL \
+        "UPDATE user_totp SET confirmed_at = ?, last_step = ?, failed = 0, locked_until = NULL, \
+           pending_binding = NULL \
          WHERE user_id = ? AND secret = ? AND confirmed_at IS NULL",
     )
     .bind(now.to_rfc3339())
@@ -344,6 +352,9 @@ mod tests {
     use crate::models::Role;
     use crate::server::db::test_pool;
 
+    /// Binding of the pending enrolments in these tests.
+    const BIND: &str = "b";
+
     /// A fixed instant, aligned to the start of a step.
     const NOW: u64 = 1_800_000_000;
 
@@ -378,12 +389,12 @@ mod tests {
     /// A confirmed TOTP whose `last_step` is rewound, so codes around [`NOW`]
     /// are all still unused.
     async fn enrolled(db: &SqlitePool) -> String {
-        let secret = begin(db, "u1", "u1@example.com")
+        let secret = begin(db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
         let now = Utc::now().timestamp() as u64;
-        confirm(db, "u1", &code_at(&secret, now)).await.unwrap();
+        confirm(db, "u1", &code_at(&secret, now), BIND).await.unwrap();
         sqlx::query("UPDATE user_totp SET last_step = 0")
             .execute(db)
             .await
@@ -403,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn otpauth_url_has_issuer_and_label() {
         let db = db_with_user().await;
-        let e = begin(&db, "u1", "u1@example.com").await.unwrap();
+        let e = begin(&db, "u1", "u1@example.com", BIND).await.unwrap();
         assert!(
             e.otpauth_url.starts_with("otpauth://totp/"),
             "{}",
@@ -420,13 +431,13 @@ mod tests {
     #[tokio::test]
     async fn begin_replaces_pending_and_refuses_when_confirmed() {
         let db = db_with_user().await;
-        let first = begin(&db, "u1", "u1@example.com")
+        let first = begin(&db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
         let second = enrolled(&db).await;
         assert_ne!(first, second);
-        let again = begin(&db, "u1", "u1@example.com").await;
+        let again = begin(&db, "u1", "u1@example.com", BIND).await;
         assert_eq!(again.err().unwrap().to_string(), "totp already enabled");
         assert!(verify(&db, "u1", &code_at(&second, NOW), NOW)
             .await
@@ -436,7 +447,7 @@ mod tests {
     #[tokio::test]
     async fn unconfirmed_totp_does_not_verify() {
         let db = db_with_user().await;
-        let secret = begin(&db, "u1", "u1@example.com")
+        let secret = begin(&db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
@@ -448,14 +459,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_code_does_not_confirm() {
+    async fn confirm_needs_the_binding_of_begin() {
         let db = db_with_user().await;
-        let secret = begin(&db, "u1", "u1@example.com")
+        let secret = begin(&db, "u1", "u1@example.com", "session-a")
             .await
             .unwrap()
             .secret_base32;
         let now = Utc::now().timestamp() as u64;
-        let err = confirm(&db, "u1", &wrong_code(&secret, now))
+        let err = confirm(&db, "u1", &code_at(&secret, now), "session-b").await.unwrap_err();
+        assert_eq!(err.to_string(), "no totp enrollment pending");
+        assert!(!is_enabled(&db, "u1").await.unwrap());
+        confirm(&db, "u1", &code_at(&secret, now), "session-a").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrong_code_does_not_confirm() {
+        let db = db_with_user().await;
+        let secret = begin(&db, "u1", "u1@example.com", BIND)
+            .await
+            .unwrap()
+            .secret_base32;
+        let now = Utc::now().timestamp() as u64;
+        let err = confirm(&db, "u1", &wrong_code(&secret, now), BIND)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "invalid code");
@@ -465,13 +490,13 @@ mod tests {
     #[tokio::test]
     async fn confirmation_code_cannot_be_replayed() {
         let db = db_with_user().await;
-        let secret = begin(&db, "u1", "u1@example.com")
+        let secret = begin(&db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
         let now = Utc::now().timestamp() as u64;
         let code = code_at(&secret, now);
-        confirm(&db, "u1", &code).await.unwrap();
+        confirm(&db, "u1", &code, BIND).await.unwrap();
         assert!(!verify(&db, "u1", &code, now).await.unwrap());
     }
 
@@ -548,12 +573,12 @@ mod tests {
     #[tokio::test]
     async fn confirm_returns_ten_unique_codes_matching_format() {
         let db = db_with_user().await;
-        let secret = begin(&db, "u1", "u1@example.com")
+        let secret = begin(&db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
         let now = Utc::now().timestamp() as u64;
-        let codes = confirm(&db, "u1", &code_at(&secret, now)).await.unwrap();
+        let codes = confirm(&db, "u1", &code_at(&secret, now), BIND).await.unwrap();
         assert_eq!(codes.len(), 10);
         codes.iter().for_each(|c| assert_format(c));
         let unique: std::collections::HashSet<_> = codes.iter().collect();
@@ -566,12 +591,12 @@ mod tests {
     async fn confirm_keeps_unused_recovery_codes() {
         let db = db_with_user().await;
         let old = regenerate_recovery_codes(&db, "u1").await.unwrap();
-        let secret = begin(&db, "u1", "u1@example.com")
+        let secret = begin(&db, "u1", "u1@example.com", BIND)
             .await
             .unwrap()
             .secret_base32;
         let now = Utc::now().timestamp() as u64;
-        assert!(confirm(&db, "u1", &code_at(&secret, now))
+        assert!(confirm(&db, "u1", &code_at(&secret, now), BIND)
             .await
             .unwrap()
             .is_empty());
@@ -673,7 +698,7 @@ mod tests {
             sql
         };
         assert!(!check(db.clone()).await);
-        begin(&db, "u1", "u1@example.com").await.unwrap();
+        begin(&db, "u1", "u1@example.com", BIND).await.unwrap();
         assert!(!check(db.clone()).await, "unconfirmed TOTP is no factor");
         sqlx::query("UPDATE user_totp SET confirmed_at = 'now'").execute(&db).await.unwrap();
         assert!(check(db.clone()).await);

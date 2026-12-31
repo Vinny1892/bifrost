@@ -897,6 +897,26 @@ async fn step_up_passkey_guards(app: &Router, pool: &SqlitePool) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(text.contains("no passkeys"), "{text}");
 
+    // "no passkeys" neither creates a step-up nor drops a pending one.
+    let token = totp_only.split_once('=').unwrap().1;
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'su-pk-none@example.com'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let pending = bifrost::server::challenges::step_up_begin(pool, &user_id, token).await.unwrap();
+    let (status, _) = call(app, "step_up_passkey_start", "{}", Some(&totp_only)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let hash = bifrost::server::challenges::session_hash(token);
+    let found = bifrost::server::challenges::find_step_up(pool, &user_id, &hash).await.unwrap();
+    assert_eq!(found.map(|c| c.id), Some(pending.clone()));
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges WHERE user_id = ?")
+        .bind(&user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    sqlx::query("DELETE FROM auth_challenges WHERE id = ?").bind(&pending).execute(pool).await.unwrap();
+
     // Without a started step-up.
     let (status, text) = call(app, "step_up_passkey_finish", &garbage, Some(&totp_only)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
@@ -924,6 +944,54 @@ async fn enroll_challenge_wins_over_session(app: &Router, pool: &SqlitePool) {
     };
     assert_eq!(pending(a.id.clone()).await, 1, "A's enrolment");
     assert_eq!(pending(b.id.clone()).await, 0, "not B's");
+}
+
+/// A pending TOTP secret is bound to the session that began it, and a first
+/// factor drops it (see also passkeys::first_passkey_drops_a_pending_totp).
+async fn pending_totp_is_bound_to_its_session(app: &Router, pool: &SqlitePool) {
+    let user = auth::create_user(pool, "su-stale@example.com", PASSWORD, Role::User).await.unwrap();
+    let s1 = second_session(pool, &user.id).await;
+    let s2 = second_session(pool, &user.id).await;
+    let (status, text) = call(app, "enroll_totp_begin", "{}", Some(&s1)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let view: TotpEnrollmentView = serde_json::from_str(&text).unwrap();
+    // Another session (e.g. a hijacked one) cannot confirm it, before...
+    let (status, text) = call(app, "enroll_totp_confirm", &code_body(&code_for(&view.secret)), Some(&s2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    // ...nor after the user got a factor, with no step-up.
+    add_fake_passkey(pool, &user.id, "su-stale-pk").await;
+    let (status, text) = call(app, "enroll_totp_confirm", &code_body(&code_for(&view.secret)), Some(&s2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(!totp_enabled(pool, &user.id).await);
+}
+
+/// Bad input to a step-up-gated admin action is refused before the step-up
+/// is spent.
+async fn admin_typo_keeps_the_step_up(app: &Router, pool: &SqlitePool) {
+    let (admin, secret, cookie) = signed_in_with_totp(pool, "su-typo@example.com", Role::Admin).await;
+    step_up(app, pool, &admin.id, &secret, &cookie).await;
+    for (body, code) in [
+        (r#"{"email":"su-typo2@example.com","password":"short","admin":true}"#, StatusCode::BAD_REQUEST),
+        (r#"{"email":"su-typo@example.com","password":"long-enough-pass","admin":true}"#, StatusCode::BAD_REQUEST),
+        (r#"{"email":"not-an-email","password":"long-enough-pass","admin":true}"#, StatusCode::BAD_REQUEST),
+    ] {
+        let (status, text) = call(app, "create_user", body, Some(&cookie)).await;
+        assert_eq!(status, code, "{body}: {text}");
+    }
+    let (status, text) = call(app, "reset_user_password", r#"{"user_id":"nobody","new":"long-enough-pass"}"#, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    let body = serde_json::json!({ "user_id": admin.id, "new": "short" }).to_string();
+    let (status, text) = call(app, "reset_user_password", &body, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    // The step-up is still there.
+    let (status, text) = call(
+        app,
+        "create_user",
+        r#"{"email":"su-typo2@example.com","password":"long-enough-pass","admin":true}"#,
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
 }
 
 async fn require_2fa_is_not_editable(app: &Router, pool: &SqlitePool, admin: &str) {
@@ -1095,4 +1163,6 @@ async fn server_functions_answer_401_and_403() {
     step_up_unlocks_adding_a_factor(&app, &pool).await;
     step_up_passkey_guards(&app, &pool).await;
     enroll_challenge_wins_over_session(&app, &pool).await;
+    pending_totp_is_bound_to_its_session(&app, &pool).await;
+    admin_typo_keeps_the_step_up(&app, &pool).await;
 }
