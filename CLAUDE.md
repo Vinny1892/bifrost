@@ -67,6 +67,7 @@ src/
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
     cleanup.rs     — background task: purge expired files & sessions hourly
 migrations/        — sqlx SQL migrations (applied automatically at startup)
+  0005_two_factor.sql, 0006_totp_pending_binding.sql — 2FA (TOTP, recovery codes, passkeys, challenges)
 assets/
   webrtc.js        — browser WebRTC + DataChannel file-transfer logic
   passkey.js       — navigator.credentials create/get, conditional UI (tests in tests/js/)

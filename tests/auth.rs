@@ -1,5 +1,9 @@
 use chrono::Utc;
-use bifrost::server::{auth, db::test_pool};
+use bifrost::server::{
+    auth,
+    challenges::{self, ChallengeKind},
+    db::test_pool,
+};
 use uuid::Uuid;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -309,6 +313,26 @@ async fn change_password_requires_current_and_revokes_other_sessions() {
     assert!(auth::validate_session(&pool, &a.token).await.is_ok(), "current session stays");
     assert!(auth::validate_session(&pool, &b.token).await.is_err(), "other sessions revoked");
     assert!(auth::login(&pool, "pw@example.com", "second-password-2").await.is_ok());
+}
+
+/// A second-factor or enrolment challenge opened with the old password must
+/// not be able to finish a login after the password changed.
+#[tokio::test]
+async fn password_change_and_reset_purge_pending_challenges() {
+    let pool = test_pool().await;
+    let user = auth::create_user(&pool, "ch@example.com", "first-password-1", Role::User).await.unwrap();
+    let session = auth::login(&pool, "ch@example.com", "first-password-1").await.unwrap();
+    let pending = |kind| challenges::create(&pool, kind, Some(&user.id), "{}");
+
+    let mfa = pending(ChallengeKind::Mfa).await.unwrap();
+    auth::reset_password(&pool, &user.id, "second-password-2").await.unwrap();
+    assert!(challenges::get(&pool, &mfa, ChallengeKind::Mfa).await.is_err(), "reset");
+
+    let enroll = pending(ChallengeKind::Enroll).await.unwrap();
+    auth::change_password(&pool, &user.id, "second-password-2", "third-password-3", &session.token)
+        .await
+        .unwrap();
+    assert!(challenges::get(&pool, &enroll, ChallengeKind::Enroll).await.is_err(), "change");
 }
 
 #[tokio::test]

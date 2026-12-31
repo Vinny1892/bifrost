@@ -173,10 +173,11 @@ pub async fn verify(pool: &SqlitePool, user_id: &str, code: &str, now_unix: u64)
     // `last_step < ?` makes a code single-use, also between concurrent calls.
     let accepted = sqlx::query(
         "UPDATE user_totp SET last_step = ?1, failed = 0, locked_until = NULL \
-         WHERE user_id = ?2 AND last_step < ?1",
+         WHERE user_id = ?2 AND last_step < ?1 AND secret = ?3 AND confirmed_at IS NOT NULL",
     )
     .bind(step)
     .bind(user_id)
+    .bind(&secret)
     .execute(pool)
     .await?;
     Ok(accepted.rows_affected() == 1)
@@ -442,6 +443,26 @@ mod tests {
         assert!(verify(&db, "u1", &code_at(&second, NOW), NOW)
             .await
             .unwrap());
+    }
+
+    /// The secret or its confirmation changes between the read of `verify` and
+    /// its accepting UPDATE (a trigger on the attempt count stands in for the
+    /// concurrent request): the code must not be accepted.
+    #[tokio::test]
+    async fn verify_refuses_a_totp_changed_under_it() {
+        for change in ["secret = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'", "confirmed_at = NULL"] {
+            let db = db_with_user().await;
+            let secret = enrolled(&db).await;
+            sqlx::query(&format!(
+                "CREATE TRIGGER swap AFTER UPDATE OF failed ON user_totp \
+                 WHEN NEW.failed = OLD.failed + 1 \
+                 BEGIN UPDATE user_totp SET {change} WHERE user_id = NEW.user_id; END"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+            assert!(!verify(&db, "u1", &code_at(&secret, NOW), NOW).await.unwrap(), "{change}");
+        }
     }
 
     #[tokio::test]

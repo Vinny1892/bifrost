@@ -160,7 +160,7 @@ If you lose every factor and your recovery codes, run this where the server's
 database is, with the same `BIFROST_DB_KEY` / `DATABASE_URL`:
 
 ```sh
-docker compose exec bifrost /app/bifrost reset-2fa <email>   # outside Docker: bifrost reset-2fa <email>
+docker compose exec -u bifrost bifrost /app/bifrost reset-2fa <email>   # outside Docker: bifrost reset-2fa <email>
 ```
 
 It removes that account's factors, recovery codes and sessions. The password

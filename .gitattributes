@@ -1,0 +1,2 @@
+# Same bytes on every OS: sqlx checksums migrations.
+*.sql -text

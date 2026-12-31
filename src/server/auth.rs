@@ -561,13 +561,7 @@ pub async fn change_password(
         return Err(anyhow!("current password is wrong"));
     }
 
-    set_password(pool, user_id, new).await?;
-    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token != ?")
-        .bind(user_id)
-        .bind(keep_token)
-        .execute(pool)
-        .await?;
-    Ok(())
+    set_password(pool, user_id, new, Some(keep_token)).await
 }
 
 /// The checks of [`reset_password`] that need no write: the password is
@@ -588,25 +582,40 @@ pub(crate) async fn check_password_reset(pool: &SqlitePool, user_id: &str, new: 
 /// Admin action: sets a new password and signs the user out everywhere.
 pub async fn reset_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
     check_password_strength(new)?;
-    set_password(pool, user_id, new).await?;
-    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+    set_password(pool, user_id, new, None).await
 }
 
-async fn set_password(pool: &SqlitePool, user_id: &str, new: &str) -> Result<()> {
+/// Stores the new password and, in the same transaction, drops the user's
+/// sessions (all but `keep_token`) and pending challenges: a half-finished
+/// login made with the old password must not be completable.
+async fn set_password(
+    pool: &SqlitePool,
+    user_id: &str,
+    new: &str,
+    keep_token: Option<&str>,
+) -> Result<()> {
     let hash = hash_password_bounded(new.to_owned()).await?;
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(Utc::now().to_rfc3339())
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(anyhow!("user not found"));
     }
+    // `IS NOT` is true for every row when there is no token to keep.
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token IS NOT ?")
+        .bind(user_id)
+        .bind(keep_token)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM auth_challenges WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

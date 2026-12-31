@@ -432,6 +432,21 @@ async fn share_token_grants_download_to_other_signed_in_users() {
 // ── Upload handler ────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn upload_with_only_mfa_cookie_is_refused() {
+    let (app, db, _router, _dir) = setup().await;
+    let user = auth::create_user(&db, "halfway_u@example.com", "correct-horse-battery", Role::User)
+        .await
+        .unwrap();
+    let challenge = challenges::create(&db, challenges::ChallengeKind::Mfa, Some(&user.id), "{}")
+        .await
+        .unwrap();
+    let cookie = format!("{}={challenge}", challenges::MFA_COOKIE);
+    let (ct, body) = make_multipart("hello.txt", "text/plain", b"hello world");
+    let resp = app.oneshot(upload_request(Some(&cookie), &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn upload_without_session_returns_401() {
     let (app, _db, _router, _dir) = setup().await;
     let (ct, body) = make_multipart("hello.txt", "text/plain", b"hello world");
