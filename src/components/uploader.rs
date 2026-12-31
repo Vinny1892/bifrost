@@ -26,7 +26,7 @@ pub struct FileUploaderProps {
 /// Files up to 32 MiB go in one `POST /api/upload`. Bigger ones go in chunks
 /// (`/api/upload/chunked`, see `server::chunked`), because Cloudflare refuses
 /// any request over 100 MB: chunks are sent in order, each retried up to 3
-/// times with a growing wait on network errors and 429/502/503/504, and on
+/// times with a growing wait on network errors and 408/429/502/503/504, and on
 /// failure the upload is aborted.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const UPLOAD_JS: &str = r#"
@@ -77,10 +77,11 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
         if (attempt > 0) await sleep(1000 * 2 ** (attempt - 1));
         r = await request("PUT", `${base}/${i}`, blob, "application/octet-stream",
           (n) => percent(offset + n, file.size));
-        // Only a broken connection, a proxy rate limit or a proxy/gateway
-        // hiccup is retried. Any answer from Bifrost itself (400/413/500…)
-        // is final: on a 500 it has already dropped the upload.
-        if (![0, 429, 502, 503, 504].includes(r.status)) break;
+        // Only a broken connection, a stalled chunk (408), a rate limit or
+        // "previous chunk still in flight" (429) or a proxy/gateway hiccup is
+        // retried. Other answers (400/413/500…) are final: on a 500 Bifrost
+        // has already dropped the upload.
+        if (![0, 408, 429, 502, 503, 504].includes(r.status)) break;
       }
       if (r.status !== 200) {
         request("DELETE", base);

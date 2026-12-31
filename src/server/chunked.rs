@@ -22,7 +22,7 @@
 //! session, `409` chunk out of order and `429` too many open sessions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -65,6 +65,12 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Chunks written at the same time, server-wide. The S3 writer holds a whole
 /// chunk in memory, so this bounds that memory (6 × 32 MiB); extra chunks wait.
 const MAX_CHUNKS_IN_FLIGHT: usize = 6;
+
+/// A chunk whose body sends nothing for this long is dropped (`408`).
+pub const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest time one chunk may take to arrive.
+pub const CHUNK_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 // ── Session registry ─────────────────────────────────────────────────────────
 
@@ -114,8 +120,25 @@ pub struct UploadSessions {
 
 struct Inner {
     chunk_size: usize,
+    idle_timeout: Duration,
+    total_timeout: Duration,
     slots: std::sync::Mutex<HashMap<Uuid, Slot>>,
+    /// Bounds the chunks the S3 writer buffers in memory at once.
     writing: tokio::sync::Semaphore,
+    /// Users with a chunk PUT in progress (one at a time per user).
+    busy: std::sync::Mutex<HashSet<String>>,
+}
+
+/// Marks a user's chunk PUT in progress; cleared on drop.
+struct BusyGuard {
+    uploads: UploadSessions,
+    owner: String,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.uploads.inner.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.owner);
+    }
 }
 
 impl Default for UploadSessions {
@@ -127,13 +150,31 @@ impl Default for UploadSessions {
 impl UploadSessions {
     /// A registry handing out `chunk_size` (tests use tiny chunks).
     pub fn with_chunk_size(chunk_size: usize) -> Self {
+        Self::with_timeouts(chunk_size, CHUNK_IDLE_TIMEOUT, CHUNK_TOTAL_TIMEOUT)
+    }
+
+    /// Like [`with_chunk_size`](Self::with_chunk_size), with custom body
+    /// timeouts per chunk (tests use short ones).
+    pub fn with_timeouts(chunk_size: usize, idle_timeout: Duration, total_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
                 chunk_size,
+                idle_timeout,
+                total_timeout,
                 slots: std::sync::Mutex::new(HashMap::new()),
                 writing: tokio::sync::Semaphore::new(MAX_CHUNKS_IN_FLIGHT),
+                busy: std::sync::Mutex::new(HashSet::new()),
             }),
         }
+    }
+
+    /// Claims `owner`'s single chunk-PUT slot; `None` if one is in progress.
+    fn try_busy(&self, owner: &str) -> Option<BusyGuard> {
+        let mut busy = self.inner.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.insert(owner.to_owned()).then(|| BusyGuard {
+            uploads: self.clone(),
+            owner: owner.to_owned(),
+        })
     }
 
     pub fn chunk_size(&self) -> usize {
@@ -391,6 +432,11 @@ async fn store_chunk(
 ) -> Result<Json<ChunkResponse>, HandlerError> {
     let owner = signed_in(state, headers).await?;
     let (id, entry) = lookup(state, raw_id, &owner)?;
+    // One chunk at a time per user, so no user can hold more than one of the
+    // server-wide write slots (the browser sends chunks one after another).
+    let _busy = state.uploads.try_busy(&owner).ok_or_else(|| {
+        (StatusCode::TOO_MANY_REQUESTS, "another chunk of yours is still being sent".to_owned())
+    })?;
     let mut session = entry.lock().await;
     if session.writer.is_none() {
         return Err(not_found());
@@ -442,32 +488,48 @@ async fn store_chunk(
     };
     // Borrowed, not moved, so the rest can still be read after an overflow.
     let mut data = body.into_data_stream();
-    let over = Arc::new(AtomicBool::new(false));
-    let broken = Arc::new(AtomicBool::new(false));
+    let flags = ChunkFlags::default();
     let stream: ByteStream<'_> = {
-        let (over, broken) = (over.clone(), broken.clone());
-        let mut seen = 0u64;
-        Box::pin((&mut data).map(move |part| match part {
-            Ok(bytes) => {
-                seen += bytes.len() as u64;
-                if seen > limit {
-                    over.store(true, Ordering::Relaxed);
-                    Err(std::io::Error::other("chunk over its limit"))
-                } else {
-                    Ok(bytes)
-                }
-            }
-            Err(e) => {
-                broken.store(true, Ordering::Relaxed);
-                Err(std::io::Error::other(e))
-            }
-        }))
+        let flags = flags.clone();
+        let idle = state.uploads.inner.idle_timeout;
+        let deadline = tokio::time::Instant::now() + state.uploads.inner.total_timeout;
+        Box::pin(futures_util::stream::unfold(
+            (&mut data, 0u64, flags),
+            move |(data, mut seen, flags)| async move {
+                let wait = idle.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let item = match tokio::time::timeout(wait, data.next()).await {
+                    Err(_) => {
+                        flags.timed_out.store(true, Ordering::Relaxed);
+                        Err(std::io::Error::other("chunk body stalled"))
+                    }
+                    Ok(None) => return None,
+                    Ok(Some(Ok(bytes))) => {
+                        seen += bytes.len() as u64;
+                        if seen > limit {
+                            flags.over.store(true, Ordering::Relaxed);
+                            Err(std::io::Error::other("chunk over its limit"))
+                        } else {
+                            Ok(bytes)
+                        }
+                    }
+                    Ok(Some(Err(e))) => {
+                        flags.broken.store(true, Ordering::Relaxed);
+                        Err(std::io::Error::other(e))
+                    }
+                };
+                Some((item, (data, seen, flags)))
+            },
+        ))
     };
 
+    // Only the S3 writer buffers the chunk in memory; local streams to disk.
+    let permit = match session.backend_kind {
+        BackendKind::S3 => Some(state.uploads.inner.writing.acquire().await.map_err(internal)?),
+        BackendKind::Local => None,
+    };
     let Some(writer) = session.writer.as_mut() else {
         return Err(not_found());
     };
-    let permit = state.uploads.inner.writing.acquire().await.map_err(internal)?;
     let written = writer.write_chunk(stream).await;
     drop(permit);
     match written {
@@ -478,7 +540,7 @@ async fn store_chunk(
             session.last_activity = Instant::now();
             Ok(Json(ChunkResponse { received: session.received }))
         }
-        Err(_) if over.load(Ordering::Relaxed) => {
+        Err(_) if flags.over.load(Ordering::Relaxed) => {
             let err = over_limit(&session);
             discard(state, id, &mut session).await;
             drop(session);
@@ -493,7 +555,13 @@ async fn store_chunk(
             }
             Err(err)
         }
-        Err(e) if broken.load(Ordering::Relaxed) => {
+        Err(_) if flags.timed_out.load(Ordering::Relaxed) => {
+            // Nothing of this chunk was kept; the client may send it again.
+            session.last_activity = Instant::now();
+            tracing::info!(file_id = %session.file_id, index, "chunked upload: chunk body stalled");
+            Err((StatusCode::REQUEST_TIMEOUT, "chunk took too long, send it again".to_owned()))
+        }
+        Err(e) if flags.broken.load(Ordering::Relaxed) => {
             // Nothing of this chunk was kept; the client sends it again.
             session.last_activity = Instant::now();
             tracing::info!(file_id = %session.file_id, index, "chunked upload: chunk broke off: {e}");
@@ -504,6 +572,14 @@ async fn store_chunk(
             Err(internal(e))
         }
     }
+}
+
+/// Why reading a chunk body stopped early.
+#[derive(Clone, Default)]
+struct ChunkFlags {
+    over: Arc<AtomicBool>,
+    broken: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
 }
 
 /// Removes session `id` and aborts its storage upload.
@@ -547,10 +623,17 @@ pub async fn complete_handler(
         return Err(quota_error(e));
     }
     let writer = session.writer.take().ok_or_else(not_found)?;
-    state.uploads.remove(id);
 
-    let size = writer.finish().await.map_err(internal)?;
-    record_upload(
+    // The session keeps reserving its size until the file row exists, so a
+    // concurrent upload cannot take that room meanwhile.
+    let size = match writer.finish().await {
+        Ok(size) => size,
+        Err(e) => {
+            state.uploads.remove(id);
+            return Err(internal(e));
+        }
+    };
+    let recorded = record_upload(
         &state,
         NewFile {
             file_id: session.file_id,
@@ -562,8 +645,9 @@ pub async fn complete_handler(
         },
         session.backend.as_ref(),
     )
-    .await
-    .map(Json)
+    .await;
+    state.uploads.remove(id);
+    recorded.map(Json)
 }
 
 /// Handles `DELETE /api/upload/chunked/{upload_id}`: aborts the upload.

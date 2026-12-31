@@ -39,6 +39,9 @@ const MAX_UPLOAD: u64 = 1024 * 1024;
 /// Chunk size of the test app's chunked uploads (tiny, so tests stay fast).
 const TEST_CHUNK: usize = 1000;
 
+/// Idle timeout of a chunk body in the test app.
+const CHUNK_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 async fn setup() -> (Router, sqlx::SqlitePool, Arc<StorageRouter>, tempfile::TempDir) {
@@ -54,7 +57,7 @@ async fn setup() -> (Router, sqlx::SqlitePool, Arc<StorageRouter>, tempfile::Tem
         db: db.clone(),
         storage: router.clone(),
         max_upload_bytes: Some(MAX_UPLOAD),
-        uploads: UploadSessions::with_chunk_size(TEST_CHUNK),
+        uploads: UploadSessions::with_timeouts(TEST_CHUNK, CHUNK_IDLE, std::time::Duration::from_secs(10)),
     };
     let app = Router::new()
         .route("/f/{file_id}", get(download_handler))
@@ -985,6 +988,64 @@ async fn overflow_found_while_reading_still_reads_the_body() {
     let (status, _) = send(&app, chunk_request_body(Some(&cookie), &id, 0, None, body)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(pulled.load(std::sync::atomic::Ordering::SeqCst), 1500);
+}
+
+/// A chunk body that sends `first` and then nothing, forever.
+fn stalled_body(first: &[u8]) -> Body {
+    use futures_util::StreamExt as _;
+    let head = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::copy_from_slice(first))]);
+    Body::from_stream(head.chain(futures_util::stream::pending()))
+}
+
+#[tokio::test]
+async fn stalled_chunk_times_out_and_can_be_resent() {
+    let (app, db, _router, dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_stall@example.com").await;
+    let data = payload(1500);
+    let id = start_chunked(&app, &cookie, "a.bin", 1500).await;
+
+    let started = std::time::Instant::now();
+    let (status, _) =
+        send(&app, chunk_request_body(Some(&cookie), &id, 0, None, stalled_body(&data[..300]))).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let (status, _) = send(&app, chunk_request(Some(&cookie), &id, 0, &data[..1000])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send(&app, chunk_request(Some(&cookie), &id, 1, &data[1000..])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, json) = send(&app, complete_request(Some(&cookie), &id)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let stored = std::fs::read(dir.path().join(json["file_id"].as_str().unwrap())).unwrap();
+    assert_eq!(stored, data);
+}
+
+#[tokio::test]
+async fn one_chunk_put_at_a_time_per_user() {
+    let (app, db, _router, _dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_concurrent@example.com").await;
+    let other = login_cookie(&db, "chunk_concurrent2@example.com").await;
+    let a = start_chunked(&app, &cookie, "a.bin", 1000).await;
+    let b = start_chunked(&app, &cookie, "b.bin", 1000).await;
+    let c = start_chunked(&app, &other, "c.bin", 1000).await;
+
+    let slow = {
+        let app = app.clone();
+        let req = chunk_request_body(Some(&cookie), &a, 0, None, stalled_body(b"xx"));
+        tokio::spawn(async move { app.oneshot(req).await.unwrap().status() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Same user, other session: refused while the first chunk is in flight.
+    let (status, _) = send(&app, chunk_request(Some(&cookie), &b, 0, &payload(1000))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Another user is not affected.
+    let (status, _) = send(&app, chunk_request(Some(&other), &c, 0, &payload(1000))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    assert_eq!(slow.await.unwrap(), StatusCode::REQUEST_TIMEOUT);
+    let (status, _) = send(&app, chunk_request(Some(&cookie), &b, 0, &payload(1000))).await;
+    assert_eq!(status, StatusCode::OK, "slot freed after the timeout");
 }
 
 #[tokio::test]
