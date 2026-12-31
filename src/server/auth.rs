@@ -376,20 +376,23 @@ pub fn clear_session_cookie(secure: bool) -> String {
     format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
 }
 
-/// Reads the session token from the cookie, or from `Authorization: Bearer`
-/// (for scripts and API clients).
-pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    let from_cookie = headers
+/// Value of the first cookie called `name`; `None` when absent or empty.
+pub(crate) fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(key, _)| *key == name)
         .map(|(_, value)| value.to_owned())
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty())
+}
 
-    from_cookie.or_else(|| {
+/// Reads the session token from the cookie, or from `Authorization: Bearer`
+/// (for scripts and API clients).
+pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE).or_else(|| {
         headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())

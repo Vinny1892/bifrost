@@ -10,11 +10,11 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use axum::http::{header, HeaderMap};
+use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 
-use super::auth::new_token;
+use super::auth::{cookie_value, new_token};
 
 /// Lifetime of a challenge and of the [`MFA_COOKIE`].
 const CHALLENGE_TTL_SECS: i64 = 300;
@@ -99,15 +99,16 @@ pub async fn create(
 }
 
 /// Reads a challenge without using it up. Fails with `"challenge expired"`
-/// when it is missing, expired or of another kind.
+/// when it is missing, expired, of another kind or out of attempts.
 pub async fn get(pool: &SqlitePool, id: &str, kind: ChallengeKind) -> Result<Challenge> {
     let row = sqlx::query(
         "SELECT id, user_id, state_json, attempts FROM auth_challenges \
-         WHERE id = ? AND kind = ? AND expires_at > ?",
+         WHERE id = ? AND kind = ? AND expires_at > ? AND attempts < ?",
     )
     .bind(id)
     .bind(kind.as_str())
     .bind(now())
+    .bind(MAX_ATTEMPTS)
     .fetch_optional(pool)
     .await?
     .ok_or_else(expired)?;
@@ -119,11 +120,12 @@ pub async fn get(pool: &SqlitePool, id: &str, kind: ChallengeKind) -> Result<Cha
 pub async fn take(pool: &SqlitePool, id: &str, kind: ChallengeKind) -> Result<Challenge> {
     let row = sqlx::query(
         "DELETE FROM auth_challenges WHERE id = ? AND kind = ? AND expires_at > ? \
-         RETURNING id, user_id, state_json, attempts",
+         AND attempts < ? RETURNING id, user_id, state_json, attempts",
     )
     .bind(id)
     .bind(kind.as_str())
     .bind(now())
+    .bind(MAX_ATTEMPTS)
     .fetch_optional(pool)
     .await?
     .ok_or_else(expired)?;
@@ -216,22 +218,14 @@ pub fn clear_mfa_cookie(secure: bool) -> String {
 
 /// Reads the challenge id from the cookie.
 pub fn mfa_from_headers(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == MFA_COOKIE)
-        .map(|(_, value)| value.to_owned())
-        .filter(|v| !v.is_empty())
+    cookie_value(headers, MFA_COOKIE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::db::test_pool;
-    use axum::http::HeaderValue;
+    use axum::http::{header, HeaderValue};
 
     async fn add_user(db: &SqlitePool, id: &str) {
         sqlx::query(
@@ -298,6 +292,36 @@ mod tests {
         expire(&db, &id).await;
         assert_expired(get(&db, &id, ChallengeKind::Enroll).await);
         assert_expired(take(&db, &id, ChallengeKind::Enroll).await);
+    }
+
+    #[tokio::test]
+    async fn row_at_max_attempts_is_unusable() {
+        let db = test_pool().await;
+        let id = create(&db, ChallengeKind::Mfa, None, "{}").await.unwrap();
+        sqlx::query("UPDATE auth_challenges SET attempts = 5 WHERE id = ?")
+            .bind(&id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_expired(get(&db, &id, ChallengeKind::Mfa).await);
+        assert_expired(take(&db, &id, ChallengeKind::Mfa).await);
+    }
+
+    #[tokio::test]
+    async fn create_sets_expiry_about_300s_ahead() {
+        let db = test_pool().await;
+        let id = create(&db, ChallengeKind::Mfa, None, "{}").await.unwrap();
+        let expires_at: String =
+            sqlx::query_scalar("SELECT expires_at FROM auth_challenges WHERE id = ?")
+                .bind(&id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let ttl = chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .unwrap()
+            .signed_duration_since(Utc::now())
+            .num_seconds();
+        assert!((295..=305).contains(&ttl), "ttl was {ttl}s");
     }
 
     #[tokio::test]
