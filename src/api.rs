@@ -38,6 +38,15 @@ pub const INVALID_CODE: &str = "invalid code";
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const STEP_UP_REQUIRED: &str = "step-up required";
 
+/// Message returned when TOTP is added a second time.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const TOTP_ALREADY_ENABLED: &str = "totp already enabled";
+
+/// Message returned for a step-up code that was already accepted (e.g. the
+/// one just typed at login).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const CODE_ALREADY_USED: &str = "code already used, wait for the next one";
+
 /// Message returned when a signed-in non-admin calls an admin function.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const ADMIN_ONLY: &str = "admin only";
@@ -48,7 +57,7 @@ mod guard {
     use dioxus::prelude::ServerFnError;
 
     use crate::models::{Role, UserInfo};
-    use crate::server::{auth, challenges, db::global_pool, passkeys};
+    use crate::server::{auth, challenges, db::global_pool, mfa_policy, passkeys, totp};
 
     /// Logs `e` and returns a generic error for the client.
     pub fn internal(e: impl std::fmt::Display) -> ServerFnError {
@@ -100,11 +109,16 @@ mod guard {
 
     /// The signed-in admin: `401` without a session, `403` for other roles.
     pub async fn require_admin() -> Result<UserInfo, ServerFnError> {
-        let (user, _) = current_user().await?;
+        require_admin_session().await.map(|(user, _)| user)
+    }
+
+    /// [`require_admin`], also returning the session token (for a step-up).
+    pub async fn require_admin_session() -> Result<(UserInfo, String), ServerFnError> {
+        let (user, token) = current_user().await?;
         if user.role != Role::Admin {
             return Err(forbidden(super::ADMIN_ONLY));
         }
-        Ok(user)
+        Ok((user, token))
     }
 
     pub fn set_cookie(value: String) {
@@ -185,19 +199,72 @@ mod guard {
         Challenge(Pending),
     }
 
-    /// A valid session wins; otherwise an `Enroll` challenge cookie; else `401`.
+    /// A live `Enroll` challenge cookie wins (the login in progress must
+    /// enrol, whatever session the browser also holds); otherwise a valid
+    /// session; else `401`.
     pub async fn enroller(headers: &HeaderMap) -> Result<Enroller, ServerFnError> {
-        if let Some(token) = auth::token_from_headers(headers) {
-            if let Ok(user) = auth::validate_session(global_pool(), &token).await {
-                return Ok(Enroller::Session { user, token });
-            }
-        }
         if challenges::mfa_from_headers(headers).is_some() {
             if let Ok(p) = pending_challenge(headers, challenges::ChallengeKind::Enroll).await {
                 return Ok(Enroller::Challenge(p));
             }
         }
+        if let Some(token) = auth::token_from_headers(headers) {
+            if let Ok(user) = auth::validate_session(global_pool(), &token).await {
+                return Ok(Enroller::Session { user, token });
+            }
+        }
         Err(unauthorized(super::NOT_AUTHENTICATED))
+    }
+
+    /// `404 Not Found` with a message for the user.
+    pub fn not_found(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 404,
+            details: None,
+        }
+    }
+
+    /// `409 Conflict` with a message for the user.
+    pub fn conflict(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 409,
+            details: None,
+        }
+    }
+
+    /// Uses up a fresh step-up of this session; `403 "step-up required"`
+    /// when there is none.
+    pub async fn take_step_up(user_id: &str, token: &str) -> Result<(), ServerFnError> {
+        match challenges::take_step_up(global_pool(), user_id, token).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.to_string() == super::STEP_UP_REQUIRED => {
+                Err(forbidden(super::STEP_UP_REQUIRED))
+            }
+            Err(e) => Err(internal(e)),
+        }
+    }
+
+    /// [`take_step_up`] when the user has a second factor. Without one there
+    /// is nothing to confirm with, and nothing it would protect: the session
+    /// alone could enrol a factor and then step up.
+    pub async fn step_up_if_enrolled(user_id: &str, token: &str) -> Result<(), ServerFnError> {
+        if totp::has_any_factor(global_pool(), user_id).await.map_err(internal)? {
+            take_step_up(user_id, token).await?;
+        }
+        Ok(())
+    }
+
+    /// The signed-in admin and their session token; the admin must have a
+    /// second factor (`403 "enable 2FA on your own account first"`), since
+    /// the 2FA admin actions need a step-up.
+    pub async fn enrolled_admin() -> Result<(UserInfo, String), ServerFnError> {
+        let (user, token) = require_admin_session().await?;
+        if !totp::has_any_factor(global_pool(), &user.id).await.map_err(internal)? {
+            return Err(forbidden(mfa_policy::NOT_ENROLLED));
+        }
+        Ok((user, token))
     }
 }
 
@@ -322,13 +389,14 @@ pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
     let headers = guard::headers().await?;
     let pool = global_pool();
     let (user_id, email) = match guard::enroller(&headers).await? {
-        guard::Enroller::Session { user, .. } => {
-            // Adding a factor when one exists needs a fresh second factor.
-            // Task 6 relaxes this to "unless a fresh step-up exists"; until
-            // then it is a hard refusal.
-            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
-                return Err(guard::forbidden(STEP_UP_REQUIRED));
+        guard::Enroller::Session { user, token } => {
+            // Answered before a step-up is spent on it.
+            if totp::is_enabled(pool, &user.id).await.map_err(guard::internal)? {
+                return Err(guard::bad_request(TOTP_ALREADY_ENABLED));
             }
+            // Adding to an existing factor needs a fresh step-up. The pending
+            // secret it creates is the authorisation confirm relies on.
+            guard::step_up_if_enrolled(&user.id, &token).await?;
             (user.id, user.email)
         }
         guard::Enroller::Challenge(pending) => {
@@ -348,7 +416,7 @@ pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
     let e = totp::begin(pool, &user_id, &email)
         .await
         .map_err(|e| match e.to_string().as_str() {
-            "totp already enabled" => ServerFnError::new("totp already enabled"),
+            TOTP_ALREADY_ENABLED => guard::bad_request(TOTP_ALREADY_ENABLED),
             _ => guard::internal(e),
         })?;
     Ok(TotpEnrollmentView {
@@ -369,14 +437,15 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
     let pool = global_pool();
     match guard::enroller(&headers).await? {
         guard::Enroller::Session { user, token } => {
-            // See enroll_totp_begin: Task 6 adds the step-up.
-            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
-                return Err(guard::forbidden(STEP_UP_REQUIRED));
-            }
+            // No step-up here: the pending secret exists only because
+            // enroll_totp_begin was allowed (first factor, or a step-up), and
+            // every session older than a first factor was signed out when it
+            // was added.
             let recovery_codes = totp::confirm(pool, &user.id, &code)
                 .await
                 .map_err(|e| match e.to_string().as_str() {
-                    "invalid code" | "no totp enrollment pending" => ServerFnError::new(e.to_string()),
+                    "invalid code" => guard::unauthorized(INVALID_CODE),
+                    "no totp enrollment pending" => guard::bad_request("no totp enrollment pending"),
                     _ => guard::internal(e),
                 })?;
             auth::revoke_other_sessions(pool, &user.id, &token)
@@ -395,7 +464,7 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
                     return Err(guard::unauthorized(INVALID_CODE));
                 }
                 Err(e) if e.to_string() == "no totp enrollment pending" => {
-                    return Err(ServerFnError::new("no totp enrollment pending"));
+                    return Err(guard::bad_request("no totp enrollment pending"));
                 }
                 Err(e) => return Err(guard::internal(e)),
             };
@@ -549,12 +618,10 @@ pub async fn passkey_register_start() -> Result<PasskeyChallenge, ServerFnError>
     let enroller = guard::enroller(&headers).await?;
     let wa = guard::webauthn()?;
     match enroller {
-        guard::Enroller::Session { user, .. } => {
-            // Adding to an existing factor needs a fresh second factor;
-            // Task 6 relaxes this hard refusal to "unless a step-up exists".
-            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
-                return Err(guard::forbidden(STEP_UP_REQUIRED));
-            }
+        guard::Enroller::Session { user, token } => {
+            // Adding to an existing factor needs a fresh step-up; the
+            // registration challenge it creates carries that authorisation.
+            guard::step_up_if_enrolled(&user.id, &token).await?;
             let (challenge_id, options) = passkeys::register_start(pool, &wa, &user)
                 .await
                 .map_err(guard::internal)?;
@@ -606,13 +673,15 @@ pub async fn passkey_register_finish(
     let wa = guard::webauthn()?;
     match enroller {
         guard::Enroller::Session { user, token } => {
-            // See passkey_register_start: Task 6 adds the step-up.
-            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
-                return Err(guard::forbidden(STEP_UP_REQUIRED));
-            }
+            // No step-up here: the registration challenge (bound to this
+            // user) was only created after one, when a factor existed.
+            let first = !totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)?;
             passkeys::register_finish(pool, &wa, &user.id, &challenge_id, &name, &credential)
                 .await
                 .map_err(guard::passkey_error)?;
+            if !first {
+                return Ok(EnrollResult { recovery_codes: Vec::new(), signed_in: false });
+            }
             let recovery_codes = totp::regenerate_recovery_codes(pool, &user.id)
                 .await
                 .map_err(guard::internal)?;
@@ -692,6 +761,185 @@ pub async fn get_security_status() -> Result<SecurityStatus, ServerFnError> {
     })
 }
 
+// ── Step-up ───────────────────────────────────────────────────────────────────
+//
+// Sensitive security actions need a second factor proven moments before: a
+// `StepUp` challenge bound to the session (SHA-256 of its token), verified by
+// a TOTP code or a passkey, valid 5 minutes and used up by one action.
+
+/// Confirms the signed-in user with a current TOTP code (not a recovery
+/// code). Wrong codes count against the per-user TOTP lock; the code just
+/// used (e.g. at login) is `400 "code already used, wait for the next one"`.
+#[server]
+pub async fn step_up_totp(code: String) -> Result<(), ServerFnError> {
+    use crate::server::{challenges, db::global_pool, totp};
+
+    let (user, token) = guard::current_user().await?;
+    let pool = global_pool();
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(guard::unauthorized(INVALID_CODE));
+    }
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    if totp::is_used_code(pool, &user.id, code, now).await.map_err(guard::internal)? {
+        return Err(guard::bad_request(CODE_ALREADY_USED));
+    }
+    match totp::verify(pool, &user.id, code, now).await {
+        Ok(true) => {}
+        Ok(false) => return Err(guard::unauthorized(INVALID_CODE)),
+        Err(e) if e.to_string() == "too many attempts" => return Err(guard::locked_out()),
+        Err(e) => return Err(guard::internal(e)),
+    }
+    let id = challenges::step_up_begin(pool, &user.id, &token)
+        .await
+        .map_err(guard::internal)?;
+    challenges::mark_verified(pool, &id).await.map_err(guard::internal)
+}
+
+/// Starts confirming the signed-in user with one of their passkeys; returns
+/// the options JSON. Replaces the session's earlier unfinished attempt.
+#[server]
+pub async fn step_up_passkey_start() -> Result<String, ServerFnError> {
+    use crate::server::{challenges, db::global_pool, passkeys};
+
+    let (user, token) = guard::current_user().await?;
+    let wa = guard::webauthn()?;
+    let pool = global_pool();
+    let id = challenges::step_up_begin(pool, &user.id, &token)
+        .await
+        .map_err(guard::internal)?;
+    passkeys::factor_start(pool, &wa, &user.id, &id)
+        .await
+        .map_err(guard::passkey_error)
+}
+
+/// Finishes [`step_up_passkey_start`]. A failed assertion is `401` and
+/// counts against the step-up (5 → gone).
+#[server]
+pub async fn step_up_passkey_finish(credential: String) -> Result<(), ServerFnError> {
+    use crate::server::{challenges, db::global_pool, passkeys};
+
+    let (user, token) = guard::current_user().await?;
+    let wa = guard::webauthn()?;
+    let pool = global_pool();
+    let failed = || guard::unauthorized(passkeys::VERIFICATION_FAILED);
+    let pending = challenges::find_step_up(pool, &user.id, &challenges::session_hash(&token))
+        .await
+        .map_err(guard::internal)?
+        .ok_or_else(failed)?;
+    if let Err(e) = passkeys::factor_finish(pool, &wa, &user.id, &pending.id, &credential).await {
+        if e.to_string() != passkeys::VERIFICATION_FAILED {
+            return Err(guard::internal(e));
+        }
+        challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
+        return Err(failed());
+    }
+    challenges::mark_verified(pool, &pending.id)
+        .await
+        .map_err(|_| failed())
+}
+
+/// Turns off the signed-in user's TOTP (step-up). `409` when 2FA is required
+/// for their role and it is their only factor.
+#[server]
+pub async fn disable_totp() -> Result<(), ServerFnError> {
+    use crate::server::{db::global_pool, mfa_policy, totp};
+
+    let (user, token) = guard::current_user().await?;
+    let pool = global_pool();
+    if !totp::is_enabled(pool, &user.id).await.map_err(guard::internal)? {
+        return Err(guard::bad_request("totp not enabled"));
+    }
+    // Answered before a step-up is spent on it; the DELETE re-checks.
+    if !mfa_policy::can_remove_factor(pool, &user.id, user.role.clone()).await.map_err(guard::internal)? {
+        return Err(guard::conflict(mfa_policy::STILL_REQUIRED));
+    }
+    guard::take_step_up(&user.id, &token).await?;
+    totp::disable(pool, &user.id, user.role)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            mfa_policy::STILL_REQUIRED => guard::conflict(mfa_policy::STILL_REQUIRED),
+            "totp not enabled" => guard::bad_request("totp not enabled"),
+            _ => guard::internal(e),
+        })
+}
+
+/// Removes one of the signed-in user's passkeys (step-up). `409` when 2FA is
+/// required for their role and it is their only factor.
+#[server]
+pub async fn remove_passkey(id: String) -> Result<(), ServerFnError> {
+    use crate::server::{db::global_pool, mfa_policy, passkeys};
+
+    let (user, token) = guard::current_user().await?;
+    let pool = global_pool();
+    if !mfa_policy::can_remove_factor(pool, &user.id, user.role.clone()).await.map_err(guard::internal)? {
+        return Err(guard::conflict(mfa_policy::STILL_REQUIRED));
+    }
+    guard::take_step_up(&user.id, &token).await?;
+    passkeys::remove(pool, &user.id, user.role, &id)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            mfa_policy::STILL_REQUIRED => guard::conflict(mfa_policy::STILL_REQUIRED),
+            passkeys::PASSKEY_NOT_FOUND => guard::not_found(passkeys::PASSKEY_NOT_FOUND),
+            _ => guard::internal(e),
+        })
+}
+
+/// Replaces the signed-in user's recovery codes (step-up); the new ones are
+/// returned once.
+#[server]
+pub async fn regenerate_recovery_codes() -> Result<Vec<String>, ServerFnError> {
+    use crate::server::{db::global_pool, totp};
+
+    let (user, token) = guard::current_user().await?;
+    guard::take_step_up(&user.id, &token).await?;
+    totp::regenerate_recovery_codes(global_pool(), &user.id)
+        .await
+        .map_err(guard::internal)
+}
+
+/// Turns "require 2FA" on or off for guests (`guests: true`) or for admins
+/// and users. Admin with a second factor, after a step-up. Turning it on
+/// signs out everybody affected who has no factor yet.
+#[server]
+pub async fn set_mfa_required(guests: bool, on: bool) -> Result<(), ServerFnError> {
+    use crate::server::{db::global_pool, mfa_policy};
+
+    let (admin, token) = guard::enrolled_admin().await?;
+    guard::take_step_up(&admin.id, &token).await?;
+    mfa_policy::set_required(global_pool(), &admin, guests, on)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            mfa_policy::NOT_ENROLLED => guard::forbidden(mfa_policy::NOT_ENROLLED),
+            _ => guard::internal(e),
+        })?;
+    tracing::info!(admin = %admin.email, guests, on, "2FA requirement changed");
+    Ok(())
+}
+
+/// Removes another user's second factors and signs them out. Admin with a
+/// second factor, after a step-up; not for the admin's own account.
+#[server]
+pub async fn reset_user_2fa(user_id: String) -> Result<(), ServerFnError> {
+    use crate::server::{db::global_pool, mfa_policy};
+
+    let (admin, token) = guard::enrolled_admin().await?;
+    if admin.id == user_id {
+        return Err(guard::bad_request("cannot reset your own 2FA"));
+    }
+    guard::take_step_up(&admin.id, &token).await?;
+    mfa_policy::reset_user(global_pool(), &admin.id, &user_id)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "user not found" => guard::not_found("user not found"),
+            "cannot reset your own 2FA" => guard::bad_request("cannot reset your own 2FA"),
+            mfa_policy::NOT_ENROLLED => guard::forbidden(mfa_policy::NOT_ENROLLED),
+            _ => guard::internal(e),
+        })?;
+    tracing::info!(admin = %admin.email, user_id = %user_id, "2FA reset by admin");
+    Ok(())
+}
+
 /// Ends the current session and clears the cookie. Succeeds even when not
 /// signed in.
 #[server]
@@ -738,10 +986,15 @@ pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
         .map_err(guard::internal)
 }
 
+/// Creates a user. Creating an admin needs a step-up (when the acting admin
+/// has a second factor).
 #[server]
 pub async fn create_user(email: String, password: String, admin: bool) -> Result<UserInfo, ServerFnError> {
-    guard::require_admin().await?;
     use crate::models::Role;
+    let (acting, token) = guard::require_admin_session().await?;
+    if admin {
+        guard::step_up_if_enrolled(&acting.id, &token).await?;
+    }
     let role = if admin { Role::Admin } else { Role::User };
     crate::server::auth::create_user(crate::server::db::global_pool(), &email, &password, role)
         .await
@@ -756,9 +1009,12 @@ pub async fn delete_user(user_id: String) -> Result<(), ServerFnError> {
         .map_err(|e| ServerFnError::new(e.to_string()))
 }
 
+/// Sets another user's password. Needs a step-up (when the acting admin has
+/// a second factor).
 #[server]
 pub async fn reset_user_password(user_id: String, new: String) -> Result<(), ServerFnError> {
-    guard::require_admin().await?;
+    let (acting, token) = guard::require_admin_session().await?;
+    guard::step_up_if_enrolled(&acting.id, &token).await?;
     crate::server::auth::reset_password(crate::server::db::global_pool(), &user_id, &new)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))

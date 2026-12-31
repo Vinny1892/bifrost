@@ -353,10 +353,11 @@ pub async fn login_from(
     let user_id: String = row.get("id");
     let email_out: String = row.get("email");
 
-    let (totp, passkey): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ?1 AND confirmed_at IS NOT NULL), \
-                EXISTS (SELECT 1 FROM passkeys WHERE user_id = ?1)",
-    )
+    let (totp, passkey): (bool, bool) = sqlx::query_as(&format!(
+        "SELECT {}, {} FROM users u WHERE u.id = ?",
+        super::totp::HAS_TOTP,
+        super::totp::HAS_PASSKEY
+    ))
     .bind(&user_id)
     .fetch_one(pool)
     .await?;
@@ -371,11 +372,6 @@ pub async fn login_from(
     clear_failures(key);
     Ok(LoginOutcome::Session(resp))
 }
-
-/// SQL condition on `users u`: the user has a confirmed TOTP or a passkey.
-const HAS_FACTOR: &str = "(EXISTS (SELECT 1 FROM user_totp t \
-                                   WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL) \
-                           OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id))";
 
 /// Creates a session for `user_id`, valid for [`SESSION_HOURS`]. Fails with
 /// `"user not found"` when the user does not exist.
@@ -424,7 +420,7 @@ async fn insert_session(
     let token = new_token();
     let now = Utc::now();
     let expires_at = (now + Duration::hours(SESSION_HOURS)).to_rfc3339();
-    let condition = if require_factor { HAS_FACTOR } else { "1" };
+    let condition = if require_factor { super::totp::HAS_FACTOR } else { "1" };
     let inserted = sqlx::query(&format!(
         "INSERT INTO user_sessions (token, user_id, created_at, expires_at) \
          SELECT ?, u.id, ?, ? FROM users u WHERE u.id = ? AND {condition}"

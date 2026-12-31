@@ -15,7 +15,8 @@ use sqlx::SqlitePool;
 use webauthn_rs::prelude::*;
 
 use super::challenges::{self, Challenge, ChallengeKind};
-use crate::models::{PasskeyInfo, UserInfo};
+use super::mfa_policy;
+use crate::models::{PasskeyInfo, Role, UserInfo};
 
 /// Error for any failed passkey ceremony (bad JSON, signature, origin, user
 /// verification, unknown credential, used-up challenge).
@@ -26,6 +27,8 @@ pub const UNAVAILABLE: &str = "passkeys unavailable on this host";
 pub const NO_PASSKEYS: &str = "no passkeys";
 /// Error of [`login_start`] when [`MAX_PENDING_LOGINS`] are pending.
 pub const TOO_MANY_LOGINS: &str = "too many pending passkey logins";
+/// Error of [`remove`] for a passkey the user does not have.
+pub const PASSKEY_NOT_FOUND: &str = "passkey not found";
 /// Error of [`clean_name`].
 pub const NAME_TOO_LONG: &str = "passkey name is too long (max 60 characters)";
 /// Ceiling on live `PasskeyLogin` challenges: a start needs no account, so
@@ -376,16 +379,33 @@ pub async fn list(pool: &SqlitePool, user_id: &str) -> Result<Vec<PasskeyInfo>> 
 }
 
 /// Removes one of the user's own passkeys; `"passkey not found"` otherwise.
-// The binary has no caller until `remove_passkey` (step-up, Task 6).
-#[allow(dead_code)]
-pub async fn remove(pool: &SqlitePool, user_id: &str, id: &str) -> Result<()> {
-    let removed = sqlx::query("DELETE FROM passkeys WHERE id = ? AND user_id = ?")
-        .bind(id)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
+/// Refused with `"2FA is required; add another method first"` when the
+/// user's role requires 2FA and it is their only factor, checked in the
+/// DELETE itself so two concurrent removals cannot both pass.
+pub async fn remove(pool: &SqlitePool, user_id: &str, role: Role, id: &str) -> Result<()> {
+    let removed = sqlx::query(&format!(
+        "DELETE FROM passkeys WHERE id = ?1 AND user_id = ?2 AND ( \
+           NOT {required} \
+           OR EXISTS (SELECT 1 FROM user_totp WHERE user_id = ?2 AND confirmed_at IS NOT NULL) \
+           OR EXISTS (SELECT 1 FROM passkeys WHERE user_id = ?2 AND id <> ?1))",
+        required = mfa_policy::required_condition(role),
+    ))
+    .bind(id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
     if removed.rows_affected() == 0 {
-        return Err(anyhow!("passkey not found"));
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM passkeys WHERE id = ? AND user_id = ?)")
+                .bind(id)
+                .bind(user_id)
+                .fetch_one(pool)
+                .await?;
+        return Err(if exists {
+            anyhow!(mfa_policy::STILL_REQUIRED)
+        } else {
+            anyhow!(PASSKEY_NOT_FOUND)
+        });
     }
     Ok(())
 }
@@ -469,7 +489,6 @@ async fn record_use(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Role;
     use crate::server::{
         challenges::{self, ChallengeKind},
         db::test_pool,
@@ -781,11 +800,48 @@ mod tests {
         let mut auth = soft();
         let key = soft_register(&db, &wa, &mut auth, &a, "a1").await;
 
-        assert!(remove(&db, &b.id, &key.id).await.is_err());
+        assert!(remove(&db, &b.id, Role::User, &key.id).await.is_err());
         assert_eq!(list(&db, &a.id).await.unwrap().len(), 1);
-        remove(&db, &a.id, &key.id).await.unwrap();
+        remove(&db, &a.id, Role::User, &key.id).await.unwrap();
         assert!(list(&db, &a.id).await.unwrap().is_empty());
-        assert!(remove(&db, &a.id, &key.id).await.is_err());
+        assert_eq!(
+            remove(&db, &a.id, Role::User, &key.id).await.unwrap_err().to_string(),
+            "passkey not found"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_keeps_the_last_required_factor() {
+        let db = test_pool().await;
+        let a = add_user(&db, "a@x.com").await;
+        for id in ["k1", "k2"] {
+            sqlx::query(
+                "INSERT INTO passkeys (id, user_id, name, passkey_json, created_at) \
+                 VALUES (?, ?, 'k', '{}', 'now')",
+            )
+            .bind(id)
+            .bind(&a.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO server_config (key, value, updated_at) VALUES ('require_2fa', 'true', 'now')")
+            .execute(&db)
+            .await
+            .unwrap();
+        remove(&db, &a.id, Role::User, "k1").await.unwrap();
+        assert_eq!(
+            remove(&db, &a.id, Role::User, "k2").await.unwrap_err().to_string(),
+            "2FA is required; add another method first"
+        );
+        // A confirmed TOTP is another factor.
+        sqlx::query("INSERT INTO user_totp (user_id, secret, confirmed_at) VALUES (?, 's', 'now')")
+            .bind(&a.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        remove(&db, &a.id, Role::User, "k2").await.unwrap();
+        assert!(list(&db, &a.id).await.unwrap().is_empty());
     }
 
     #[test]

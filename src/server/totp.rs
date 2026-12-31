@@ -4,10 +4,6 @@
 //! Parameters are the ones every authenticator app (1Password included)
 //! assumes: SHA-1, 6 digits, 30 s period, one step of clock skew each way.
 
-// The binary compiles this module too and nothing there calls it yet; remove
-// once the 2FA flows are wired in.
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use rand::{rngs::OsRng, Rng};
@@ -15,6 +11,29 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
+
+use super::mfa_policy;
+use crate::models::Role;
+
+// "Has a second factor" is written once, here, as SQL conditions on a
+// `users u` row; every query that asks it (login, session issue, the
+// requirement switch) uses these.
+macro_rules! has_totp_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM user_totp t WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL)"
+    };
+}
+macro_rules! has_passkey_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id)"
+    };
+}
+/// SQL condition on `users u`: a confirmed TOTP.
+pub(crate) const HAS_TOTP: &str = has_totp_sql!();
+/// SQL condition on `users u`: at least one passkey.
+pub(crate) const HAS_PASSKEY: &str = has_passkey_sql!();
+/// SQL condition on `users u`: a confirmed TOTP or a passkey.
+pub(crate) const HAS_FACTOR: &str = concat!("(", has_totp_sql!(), " OR ", has_passkey_sql!(), ")");
 
 /// Seconds a code is valid for.
 const PERIOD: u64 = 30;
@@ -155,6 +174,24 @@ pub async fn verify(pool: &SqlitePool, user_id: &str, code: &str, now_unix: u64)
     Ok(accepted.rows_affected() == 1)
 }
 
+/// Whether `code` is one the user's confirmed TOTP already accepted (its step
+/// is at or below `last_step`) and no unused step around `now_unix` matches
+/// it. Not an attempt: nothing is counted. For the "wait for the next code"
+/// message, so a code reused right after login is not reported as wrong.
+pub async fn is_used_code(pool: &SqlitePool, user_id: &str, code: &str, now_unix: u64) -> Result<bool> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT secret, last_step FROM user_totp WHERE user_id = ? AND confirmed_at IS NOT NULL",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((secret, last_step)) = row else {
+        return Ok(false);
+    };
+    let steps = matching_steps(&secret, code, now_unix)?;
+    Ok(!steps.is_empty() && steps.iter().all(|step| *step <= last_step))
+}
+
 /// Uses up a recovery code; case and whitespace do not matter.
 pub async fn use_recovery_code(pool: &SqlitePool, user_id: &str, code: &str) -> Result<bool> {
     let normalized: String = code
@@ -182,12 +219,27 @@ pub async fn regenerate_recovery_codes(pool: &SqlitePool, user_id: &str) -> Resu
     Ok(codes)
 }
 
-/// Removes the user's TOTP secret. Recovery codes and passkeys stay.
-pub async fn disable(pool: &SqlitePool, user_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM user_totp WHERE user_id = ?")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
+/// Removes the user's confirmed TOTP; recovery codes and passkeys stay.
+/// Refused with `"2FA is required; add another method first"` when the
+/// user's role requires 2FA and it is their only factor (checked in the
+/// DELETE itself, so two concurrent removals cannot both pass), and with
+/// `"totp not enabled"` when there is none.
+pub async fn disable(pool: &SqlitePool, user_id: &str, role: Role) -> Result<()> {
+    let removed = sqlx::query(&format!(
+        "DELETE FROM user_totp WHERE user_id = ?1 AND confirmed_at IS NOT NULL \
+           AND (NOT {required} OR EXISTS (SELECT 1 FROM passkeys WHERE user_id = ?1))",
+        required = mfa_policy::required_condition(role),
+    ))
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    if removed.rows_affected() == 0 {
+        return Err(if is_enabled(pool, user_id).await? {
+            anyhow!(mfa_policy::STILL_REQUIRED)
+        } else {
+            anyhow!("totp not enabled")
+        });
+    }
     Ok(())
 }
 
@@ -203,15 +255,12 @@ pub async fn is_enabled(pool: &SqlitePool, user_id: &str) -> Result<bool> {
 
 /// Whether the user has a confirmed TOTP or at least one passkey.
 pub async fn has_any_factor(pool: &SqlitePool, user_id: &str) -> Result<bool> {
-    if is_enabled(pool, user_id).await? {
-        return Ok(true);
-    }
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM passkeys WHERE user_id = ?)")
+    let found: Option<bool> =
+        sqlx::query_scalar(&format!("SELECT {HAS_FACTOR} FROM users u WHERE u.id = ?"))
             .bind(user_id)
-            .fetch_one(pool)
-            .await?,
-    )
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.unwrap_or(false))
 }
 
 fn build(secret: Vec<u8>, account: &str) -> Result<TOTP> {
@@ -229,6 +278,11 @@ fn build(secret: Vec<u8>, account: &str) -> Result<TOTP> {
 
 /// The time step, within one of `now_unix`'s, whose code is `code`.
 fn matching_step(secret_base32: &str, code: &str, now_unix: u64) -> Result<Option<i64>> {
+    Ok(matching_steps(secret_base32, code, now_unix)?.first().copied())
+}
+
+/// Every time step, within one of `now_unix`'s, whose code is `code`.
+fn matching_steps(secret_base32: &str, code: &str, now_unix: u64) -> Result<Vec<i64>> {
     let secret = Secret::Encoded(secret_base32.into())
         .to_bytes()
         .map_err(|e| anyhow!("totp secret: {e:?}"))?;
@@ -237,8 +291,9 @@ fn matching_step(secret_base32: &str, code: &str, now_unix: u64) -> Result<Optio
     let code = code.trim();
     let current = now_unix / PERIOD;
     Ok((current.saturating_sub(1)..=current + 1)
-        .find(|step| totp.generate(step * PERIOD) == code)
-        .map(|step| step as i64))
+        .filter(|step| totp.generate(step * PERIOD) == code)
+        .map(|step| step as i64)
+        .collect())
 }
 
 /// `unix` in the format timestamps are stored (and compared) in.
@@ -286,6 +341,7 @@ fn hash_code(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Role;
     use crate::server::db::test_pool;
 
     /// A fixed instant, aligned to the start of a step.
@@ -558,10 +614,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn used_code_is_recognised_without_counting_a_miss() {
+        let db = db_with_user().await;
+        let secret = enrolled(&db).await;
+        let code = code_at(&secret, NOW);
+        assert!(!is_used_code(&db, "u1", &code, NOW).await.unwrap(), "not used yet");
+        assert!(verify(&db, "u1", &code, NOW).await.unwrap());
+        for _ in 0..10 {
+            assert!(is_used_code(&db, "u1", &code, NOW).await.unwrap());
+        }
+        let failed: i64 = sqlx::query_scalar("SELECT failed FROM user_totp WHERE user_id = 'u1'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(failed, 0);
+        // The next step's code is not used; a wrong code is not "used" either.
+        assert!(!is_used_code(&db, "u1", &code_at(&secret, NOW + 30), NOW).await.unwrap());
+        assert!(!is_used_code(&db, "u1", &wrong_code(&secret, NOW), NOW).await.unwrap());
+        assert!(!is_used_code(&db, "nobody", &code, NOW).await.unwrap());
+    }
+
+    async fn require_for_users(db: &SqlitePool) {
+        sqlx::query("INSERT INTO server_config (key, value, updated_at) VALUES ('require_2fa', 'true', 'now')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disable_refuses_the_last_required_factor() {
+        let db = db_with_user().await;
+        assert_eq!(
+            disable(&db, "u1", Role::User).await.unwrap_err().to_string(),
+            "totp not enabled"
+        );
+        enrolled(&db).await;
+        require_for_users(&db).await;
+        assert_eq!(
+            disable(&db, "u1", Role::User).await.unwrap_err().to_string(),
+            "2FA is required; add another method first"
+        );
+        assert!(is_enabled(&db, "u1").await.unwrap());
+        // Guests are not covered by `require_2fa`.
+        sqlx::query("UPDATE users SET role = 'GUEST' WHERE id = 'u1'").execute(&db).await.unwrap();
+        disable(&db, "u1", Role::Guest).await.unwrap();
+        assert!(!is_enabled(&db, "u1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn factor_sql_agrees_with_has_any_factor() {
+        let db = db_with_user().await;
+        let check = |db: SqlitePool| async move {
+            let sql: bool = sqlx::query_scalar(&format!("SELECT {HAS_FACTOR} FROM users u WHERE u.id = 'u1'"))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(sql, has_any_factor(&db, "u1").await.unwrap());
+            sql
+        };
+        assert!(!check(db.clone()).await);
+        begin(&db, "u1", "u1@example.com").await.unwrap();
+        assert!(!check(db.clone()).await, "unconfirmed TOTP is no factor");
+        sqlx::query("UPDATE user_totp SET confirmed_at = 'now'").execute(&db).await.unwrap();
+        assert!(check(db.clone()).await);
+        sqlx::query("DELETE FROM user_totp").execute(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO passkeys (id, user_id, name, passkey_json, created_at) \
+             VALUES ('p1', 'u1', 'k', '{}', 'now')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(check(db.clone()).await);
+    }
+
+    #[tokio::test]
     async fn disable_removes_totp_but_passkeys_still_count() {
         let db = db_with_user().await;
         enrolled(&db).await;
-        disable(&db, "u1").await.unwrap();
+        disable(&db, "u1", Role::User).await.unwrap();
         assert!(!is_enabled(&db, "u1").await.unwrap());
         assert!(!has_any_factor(&db, "u1").await.unwrap());
         sqlx::query(

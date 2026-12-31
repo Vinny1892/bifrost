@@ -5,13 +5,10 @@
 //! A challenge is not a session: its id (cookie [`MFA_COOKIE`] or request body)
 //! is never accepted by `auth::token_from_headers`.
 
-// The binary compiles this module too and nothing there calls most of it yet;
-// remove once the 2FA flows are wired in.
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Result};
 use axum::http::HeaderMap;
 use chrono::{Duration, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 
 use super::auth::{cookie_value, new_token};
@@ -52,18 +49,14 @@ pub struct Challenge {
     pub id: String,
     /// `None` for a passkey login, where the user is not known yet.
     pub user_id: Option<String>,
-    pub kind: ChallengeKind,
     pub state_json: String,
-    pub attempts: i64,
 }
 
-fn from_row(row: SqliteRow, kind: ChallengeKind) -> Result<Challenge> {
+fn from_row(row: SqliteRow) -> Result<Challenge> {
     Ok(Challenge {
         id: row.try_get("id")?,
         user_id: row.try_get("user_id")?,
-        kind,
         state_json: row.try_get("state_json")?,
-        attempts: row.try_get("attempts")?,
     })
 }
 
@@ -112,7 +105,7 @@ pub async fn get(pool: &SqlitePool, id: &str, kind: ChallengeKind) -> Result<Cha
     .fetch_optional(pool)
     .await?
     .ok_or_else(expired)?;
-    from_row(row, kind)
+    from_row(row)
 }
 
 /// Like [`get`], but deletes the challenge in the same statement, so only one
@@ -129,7 +122,7 @@ pub async fn take(pool: &SqlitePool, id: &str, kind: ChallengeKind) -> Result<Ch
     .fetch_optional(pool)
     .await?
     .ok_or_else(expired)?;
-    from_row(row, kind)
+    from_row(row)
 }
 
 /// The user's live, not yet verified step-up challenge for one login session,
@@ -153,8 +146,77 @@ pub async fn find_step_up(
     .bind(session_hash)
     .fetch_optional(pool)
     .await?
-    .map(|row| from_row(row, ChallengeKind::StepUp))
+    .map(from_row)
     .transpose()
+}
+
+/// SHA-256 hex of a session token: what a step-up challenge is bound to.
+pub fn session_hash(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Starts a step-up for one login session of `user_id`: a `StepUp`
+/// challenge with state `{"session": sha256(token), "verified": false}`.
+/// The session's earlier unverified step-ups are dropped, so there is at
+/// most one pending per session.
+pub async fn step_up_begin(pool: &SqlitePool, user_id: &str, session_token: &str) -> Result<String> {
+    let hash = session_hash(session_token);
+    sqlx::query(
+        "DELETE FROM auth_challenges WHERE user_id = ? AND kind = ? \
+           AND json_extract(state_json, '$.session') = ? \
+           AND json_extract(state_json, '$.verified') = 0",
+    )
+    .bind(user_id)
+    .bind(ChallengeKind::StepUp.as_str())
+    .bind(&hash)
+    .execute(pool)
+    .await?;
+    let state = serde_json::json!({ "session": hash, "verified": false }).to_string();
+    create(pool, ChallengeKind::StepUp, Some(user_id), &state).await
+}
+
+/// Marks a live step-up as done (a second factor was just proven); its
+/// expiry does not move. Fails with `"challenge expired"` otherwise.
+pub async fn mark_verified(pool: &SqlitePool, id: &str) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE auth_challenges SET state_json = json_set(state_json, '$.verified', json('true')) \
+         WHERE id = ? AND kind = ? AND expires_at > ? AND attempts < ?",
+    )
+    .bind(id)
+    .bind(ChallengeKind::StepUp.as_str())
+    .bind(now())
+    .bind(MAX_ATTEMPTS)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(expired());
+    }
+    Ok(())
+}
+
+/// Uses up a verified, unexpired step-up of `user_id` for this session, in
+/// one statement (one sensitive action per step-up, also between concurrent
+/// calls). Fails with `"step-up required"` when there is none.
+pub async fn take_step_up(pool: &SqlitePool, user_id: &str, session_token: &str) -> Result<()> {
+    let taken: Option<String> = sqlx::query_scalar(
+        "DELETE FROM auth_challenges WHERE id = ( \
+           SELECT id FROM auth_challenges \
+           WHERE user_id = ? AND kind = ? AND expires_at > ? \
+             AND json_extract(state_json, '$.session') = ? \
+             AND json_extract(state_json, '$.verified') = 1 \
+           LIMIT 1) \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(ChallengeKind::StepUp.as_str())
+    .bind(now())
+    .bind(session_hash(session_token))
+    .fetch_optional(pool)
+    .await?;
+    taken.map(|_| ()).ok_or_else(|| anyhow!("step-up required"))
 }
 
 /// Replaces the state of a challenge; its expiry does not move.
@@ -229,12 +291,6 @@ pub fn mfa_cookie(id: &str, secure: bool) -> String {
     )
 }
 
-/// `Set-Cookie` value that deletes the challenge cookie.
-pub fn clear_mfa_cookie(secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-    format!("{MFA_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
-}
-
 /// Reads the challenge id from the cookie.
 pub fn mfa_from_headers(headers: &HeaderMap) -> Option<String> {
     cookie_value(headers, MFA_COOKIE)
@@ -268,6 +324,14 @@ mod tests {
             .unwrap();
     }
 
+    async fn attempts(db: &SqlitePool, id: &str) -> i64 {
+        sqlx::query_scalar("SELECT attempts FROM auth_challenges WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
     fn assert_expired(result: Result<Challenge>) {
         assert_eq!(result.unwrap_err().to_string(), "challenge expired");
     }
@@ -282,9 +346,8 @@ mod tests {
         let c = get(&db, &id, ChallengeKind::Mfa).await.unwrap();
         assert_eq!(c.id, id);
         assert_eq!(c.user_id.as_deref(), Some("u1"));
-        assert_eq!(c.kind, ChallengeKind::Mfa);
         assert_eq!(c.state_json, r#"{"a":1}"#);
-        assert_eq!(c.attempts, 0);
+        assert_eq!(attempts(&db, &id).await, 0);
 
         update_state(&db, &id, r#"{"a":2}"#).await.unwrap();
         let c = get(&db, &id, ChallengeKind::Mfa).await.unwrap();
@@ -358,7 +421,8 @@ mod tests {
         let id = create(&db, ChallengeKind::Mfa, None, "{}").await.unwrap();
         for n in 1..5 {
             assert!(!fail(&db, &id).await.unwrap());
-            assert_eq!(get(&db, &id, ChallengeKind::Mfa).await.unwrap().attempts, n);
+            assert!(get(&db, &id, ChallengeKind::Mfa).await.is_ok());
+            assert_eq!(attempts(&db, &id).await, n);
         }
         assert!(fail(&db, &id).await.unwrap());
         assert_expired(get(&db, &id, ChallengeKind::Mfa).await);
@@ -386,7 +450,6 @@ mod tests {
 
         let found = find_step_up(&db, "u1", "abc").await.unwrap().unwrap();
         assert_eq!(found.id, id);
-        assert_eq!(found.kind, ChallengeKind::StepUp);
         assert!(find_step_up(&db, "u2", "abc").await.unwrap().is_none());
         assert!(find_step_up(&db, "u1", "other").await.unwrap().is_none());
 
@@ -396,6 +459,53 @@ mod tests {
         update_state(&db, &id, state).await.unwrap();
         expire(&db, &id).await;
         assert!(find_step_up(&db, "u1", "abc").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn step_up_must_be_verified_and_is_single_use() {
+        let db = test_pool().await;
+        add_user(&db, "u1").await;
+        let id = step_up_begin(&db, "u1", "token-a").await.unwrap();
+        let c = get(&db, &id, ChallengeKind::StepUp).await.unwrap();
+        let state: serde_json::Value = serde_json::from_str(&c.state_json).unwrap();
+        assert_eq!(
+            state,
+            serde_json::json!({ "session": session_hash("token-a"), "verified": false })
+        );
+        assert_eq!(session_hash("token-a").len(), 64);
+        assert!(find_step_up(&db, "u1", &session_hash("token-a")).await.unwrap().is_some());
+
+        // Not verified yet.
+        assert_eq!(
+            take_step_up(&db, "u1", "token-a").await.unwrap_err().to_string(),
+            "step-up required"
+        );
+        mark_verified(&db, &id).await.unwrap();
+        assert!(find_step_up(&db, "u1", &session_hash("token-a")).await.unwrap().is_none());
+        take_step_up(&db, "u1", "token-a").await.unwrap();
+        // Used up.
+        assert!(take_step_up(&db, "u1", "token-a").await.is_err());
+        assert!(mark_verified(&db, &id).await.is_err(), "gone");
+    }
+
+    #[tokio::test]
+    async fn step_up_is_bound_to_user_and_session_and_expires() {
+        let db = test_pool().await;
+        add_user(&db, "u1").await;
+        add_user(&db, "u2").await;
+        let id = step_up_begin(&db, "u1", "token-a").await.unwrap();
+        mark_verified(&db, &id).await.unwrap();
+        assert!(take_step_up(&db, "u1", "token-b").await.is_err());
+        assert!(take_step_up(&db, "u2", "token-a").await.is_err());
+
+        expire(&db, &id).await;
+        assert!(take_step_up(&db, "u1", "token-a").await.is_err());
+
+        // A new step-up replaces the session's unverified ones.
+        let first = step_up_begin(&db, "u1", "token-a").await.unwrap();
+        let second = step_up_begin(&db, "u1", "token-a").await.unwrap();
+        assert_expired(get(&db, &first, ChallengeKind::StepUp).await);
+        assert!(get(&db, &second, ChallengeKind::StepUp).await.is_ok());
     }
 
     #[tokio::test]
@@ -416,11 +526,6 @@ mod tests {
         }
         assert!(!cookie.contains("Secure"));
         assert!(mfa_cookie("abc", true).contains("; Secure"));
-
-        let cleared = clear_mfa_cookie(true);
-        assert!(cleared.starts_with("bifrost_mfa=;"));
-        assert!(cleared.contains("Max-Age=0") && cleared.contains("; Secure"));
-        assert!(!clear_mfa_cookie(false).contains("Secure"));
     }
 
     #[test]

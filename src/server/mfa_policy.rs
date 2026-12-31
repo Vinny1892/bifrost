@@ -1,10 +1,6 @@
 //! Who must have a second factor, and how factors are taken away again: the
 //! per-role requirement flags and the reset used by admins and the CLI.
 
-// The binary compiles this module too and only calls `reset_by_email`; remove
-// once the 2FA flows are wired in.
-#![allow(dead_code)]
-
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use sqlx::SqlitePool;
@@ -12,7 +8,10 @@ use sqlx::SqlitePool;
 use super::totp;
 use crate::models::auth::{Role, UserInfo};
 
-const NOT_ENROLLED: &str = "enable 2FA on your own account first";
+/// Error of an admin action by an admin who has no second factor.
+pub const NOT_ENROLLED: &str = "enable 2FA on your own account first";
+/// Error when removing a factor would leave none while 2FA is required.
+pub const STILL_REQUIRED: &str = "2FA is required; add another method first";
 
 /// `server_config` key of the requirement for guests, or for admins and users.
 /// Not editable through the general config screen.
@@ -22,6 +21,17 @@ fn flag_key(guests: bool) -> &'static str {
     } else {
         "require_2fa"
     }
+}
+
+/// SQL condition: 2FA is required for `role`. Evaluated inside the statement
+/// that uses it, so a removal and a concurrent change of the flag cannot
+/// interleave.
+pub(crate) fn required_condition(role: Role) -> String {
+    // The key is one of two constants, never user input.
+    format!(
+        "EXISTS (SELECT 1 FROM server_config WHERE key = '{}' AND value = 'true')",
+        flag_key(role == Role::Guest)
+    )
 }
 
 /// Whether users of `role` must have a second factor.
@@ -53,13 +63,11 @@ pub async fn set_required(pool: &SqlitePool, actor: &UserInfo, guests: bool, on:
     .execute(&mut *tx)
     .await?;
     if on {
-        sqlx::query(
+        sqlx::query(&format!(
             "DELETE FROM user_sessions WHERE user_id IN ( \
-               SELECT id FROM users u WHERE (u.role = 'GUEST') = ? \
-                 AND NOT EXISTS (SELECT 1 FROM user_totp t \
-                                 WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL) \
-                 AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id))",
-        )
+               SELECT id FROM users u WHERE (u.role = 'GUEST') = ? AND NOT {})",
+            totp::HAS_FACTOR
+        ))
         .bind(guests)
         .execute(&mut *tx)
         .await?;
@@ -115,7 +123,9 @@ async fn remove_factors(pool: &SqlitePool, user_id: &str) -> Result<()> {
 }
 
 /// Whether the user may remove one of their factors: not if the role requires
-/// 2FA and it is the only one left.
+/// 2FA and it is the only one left. A pre-check for a clear answer before a
+/// step-up is spent; the removal itself re-checks atomically
+/// (`totp::disable`, `passkeys::remove`).
 pub async fn can_remove_factor(pool: &SqlitePool, user_id: &str, role: Role) -> Result<bool> {
     if !required_for(pool, role).await? {
         return Ok(true);
