@@ -189,6 +189,12 @@ async fn run_server() {
         let backend = LocalStorage::new(&local_cfg.path)
             .await
             .expect("local storage init failed");
+        // Uploads cut off by the last shutdown leave temp files behind.
+        match backend.remove_stale_parts().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("storage: removed {n} unfinished upload temp files"),
+            Err(e) => tracing::warn!("storage: could not sweep unfinished upload temp files: {e}"),
+        }
         Some(Arc::new(backend))
     } else {
         None

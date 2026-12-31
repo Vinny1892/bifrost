@@ -43,6 +43,23 @@ impl LocalStorage {
         Ok(Self { base_path })
     }
 
+    /// Deletes the `*.part` temp files of uploads that never finished.
+    ///
+    /// Call it at startup only: no upload survives a restart (chunked
+    /// sessions live in memory), so every `.part` then is an orphan.
+    pub async fn remove_stale_parts(&self) -> Result<usize, StorageError> {
+        let mut removed = 0;
+        let mut entries = tokio::fs::read_dir(&self.base_path).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "part") && entry.file_type().await?.is_file() {
+                tokio::fs::remove_file(&path).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Resolves `key` to an absolute path inside [`base_path`].
     ///
     /// Keys are flattened to a single file name made of `[A-Za-z0-9._-]`
@@ -366,6 +383,20 @@ mod tests {
         w.write_chunk(chunk(vec![Ok(Bytes::from("second"))])).await.unwrap();
         assert_eq!(w.finish().await.unwrap(), 12);
         assert_eq!(s.get("obj").await.unwrap(), Bytes::from("first-second"));
+    }
+
+    #[tokio::test]
+    async fn stale_part_files_are_removed() {
+        let dir = tempdir().unwrap();
+        let s = LocalStorage::new(dir.path()).await.unwrap();
+        s.put("kept", Bytes::from("x")).await.unwrap();
+        let mut w = s.begin_upload("orphan").await.unwrap();
+        w.write_chunk(chunk(vec![Ok(Bytes::from("half"))])).await.unwrap();
+        drop(w); // the server died mid-upload
+
+        assert_eq!(s.remove_stale_parts().await.unwrap(), 1);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("kept")]);
     }
 
     #[tokio::test]
