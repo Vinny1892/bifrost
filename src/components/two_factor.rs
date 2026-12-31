@@ -33,6 +33,7 @@ pub fn security_error(raw: &str) -> String {
         crate::api::TOTP_ALREADY_ENABLED => "O app autenticador já está ativo",
         "enable 2FA on your own account first" => "Ative o 2FA na sua conta primeiro",
         "2FA is required; add another method first" => "O 2FA é obrigatório: adicione outro método antes",
+        "no totp enrollment pending" => "Cadastro do app expirou, comece de novo",
         "passkey verification failed" => "Não foi possível confirmar a passkey",
         "passkeys unavailable on this host" => "Passkeys não funcionam neste endereço",
         m if m.starts_with("too many") => "Muitas tentativas, aguarde",
@@ -192,11 +193,22 @@ pub fn TotpSecret(view: TotpEnrollmentView) -> Element {
     }
 }
 
+/// Label of the copy button, given the last list copied and whether it worked.
+/// A newer list than that one has not been copied.
+fn copy_label(copied: Option<&(String, bool)>, codes: &str) -> &'static str {
+    match copied {
+        Some((last, true)) if last == codes => "Copiados",
+        Some((last, false)) if last == codes => "Não foi possível copiar",
+        _ => "Copiar todos",
+    }
+}
+
 /// Recovery codes, which the server shows only once, and a button to copy them.
 #[component]
 pub fn RecoveryCodes(codes: Vec<String>) -> Element {
-    let mut copied = use_signal(|| Option::<bool>::None);
+    let mut copied = use_signal(|| Option::<(String, bool)>::None);
     let all = codes.join("\n");
+    let label = copy_label(copied.read().as_ref(), &all);
 
     rsx! {
         p { class: TEXT, "Guarde os códigos de recuperação: cada um vale uma vez e eles não serão mostrados de novo." }
@@ -210,13 +222,12 @@ pub fn RecoveryCodes(codes: Vec<String>) -> Element {
             r#type: "button",
             onclick: move |_| {
                 let all = all.clone();
-                spawn(async move { copied.set(Some(passkey::copy(all).await)) });
+                spawn(async move {
+                    let worked = passkey::copy(all.clone()).await;
+                    copied.set(Some((all, worked)));
+                });
             },
-            match copied() {
-                Some(true) => "Copiados",
-                Some(false) => "Não foi possível copiar",
-                None => "Copiar todos",
-            }
+            "{label}"
         }
     }
 }
@@ -244,6 +255,23 @@ mod tests {
         ] {
             assert_eq!(security_error(&wrapped(raw)), copy);
         }
+    }
+
+    #[test]
+    fn a_dropped_enrolment_says_to_start_over() {
+        assert_eq!(
+            security_error(&wrapped("no totp enrollment pending")),
+            "Cadastro do app expirou, comece de novo"
+        );
+    }
+
+    #[test]
+    fn new_codes_are_not_shown_as_copied() {
+        let done = ("a\nb".to_owned(), true);
+        assert_eq!(copy_label(None, "a\nb"), "Copiar todos");
+        assert_eq!(copy_label(Some(&done), "a\nb"), "Copiados");
+        assert_eq!(copy_label(Some(&done), "c\nd"), "Copiar todos");
+        assert_eq!(copy_label(Some(&("a\nb".to_owned(), false)), "a\nb"), "Não foi possível copiar");
     }
 
     #[test]

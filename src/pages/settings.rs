@@ -421,14 +421,20 @@ fn UsersSection(my_id: String) -> Element {
     let mut password = use_signal(String::new);
     let mut admin = use_signal(|| false);
     let mut state = use_signal(|| Option::<Result<String, String>>::None);
+    // One request at a time, so a double submit opens one step-up dialog.
+    let mut busy = use_signal(|| false);
 
     let create = move |evt: Event<FormData>| {
         evt.prevent_default();
+        if *busy.peek() {
+            return;
+        }
+        busy.set(true);
         let (e, p, a) = (email.read().clone(), password.read().clone(), *admin.read());
         spawn(async move {
-            let Some(result) = step_up.run(|| create_user(e.clone(), p.clone(), a)).await else {
-                return;
-            };
+            let result = step_up.run(|| create_user(e.clone(), p.clone(), a)).await;
+            busy.set(false);
+            let Some(result) = result else { return };
             match result {
                 Ok(u) => {
                     email.set(String::new());
@@ -473,7 +479,7 @@ fn UsersSection(my_id: String) -> Element {
                 }
                 div { class: "flex items-center justify-between",
                     Status { state: state.read().clone() }
-                    button { class: BTN, r#type: "submit", "Create user" }
+                    button { class: BTN, r#type: "submit", disabled: busy(), "Create user" }
                 }
             }
         }
@@ -489,6 +495,8 @@ fn UserRow(
 ) -> Element {
     let step_up = use_context::<StepUp>();
     let mut confirm_reset = use_signal(|| false);
+    // Shared by the two step-up actions of this row.
+    let mut busy = use_signal(|| false);
     let mut new_pw = use_signal(String::new);
     let mut quota = use_signal(|| match user.quota_bytes {
         None => String::new(),
@@ -515,7 +523,7 @@ fn UserRow(
                 }
                 div { class: "flex gap-2",
                     if !own {
-                        button { class: BTN_DANGER, r#type: "button",
+                        button { class: BTN_DANGER, r#type: "button", disabled: busy(),
                             onclick: move |_| confirm_reset.set(true),
                             "Zerar 2FA"
                         }
@@ -541,10 +549,16 @@ fn UserRow(
                         button { class: BTN_DANGER, r#type: "button",
                             onclick: move |_| {
                                 confirm_reset.set(false);
+                                if *busy.peek() {
+                                    return;
+                                }
+                                busy.set(true);
                                 let id = id_2fa.clone();
                                 let email = email_2fa.clone();
                                 spawn(async move {
-                                    if let Some(result) = step_up.run(|| reset_user_2fa(id.clone())).await {
+                                    let result = step_up.run(|| reset_user_2fa(id.clone())).await;
+                                    busy.set(false);
+                                    if let Some(result) = result {
                                         on_change.call(result.map(|()| format!("2FA de {email} zerado")));
                                     }
                                 });
@@ -558,13 +572,19 @@ fn UserRow(
             div { class: "flex gap-2",
                 input { class: INPUT, r#type: "password", placeholder: "new password", autocomplete: "new-password",
                     value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
-                button { class: BTN, r#type: "button",
+                button { class: BTN, r#type: "button", disabled: busy(),
                     onclick: move |_| {
+                        if *busy.peek() {
+                            return;
+                        }
+                        busy.set(true);
                         let id = id_pw.clone();
                         let pw = new_pw.read().clone();
                         spawn(async move {
                             let call = || reset_user_password(id.clone(), pw.clone());
-                            let Some(res) = step_up.run(call).await else { return };
+                            let res = step_up.run(call).await;
+                            busy.set(false);
+                            let Some(res) = res else { return };
                             if res.is_ok() { new_pw.set(String::new()); }
                             on_change.call(res.map(|()| "Password reset".to_owned()));
                         });

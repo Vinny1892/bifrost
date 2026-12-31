@@ -9,7 +9,7 @@ use crate::api::{
 use crate::components::passkey;
 use crate::components::step_up::StepUp;
 use crate::components::two_factor::{
-    format_date, js_error, security_error, CodeForm, RecoveryCodes, TotpSecret, LINK, TEXT,
+    clean_error, format_date, js_error, security_error, CodeForm, RecoveryCodes, TotpSecret, LINK, TEXT,
 };
 use crate::models::{SecurityStatus, TotpEnrollmentView};
 
@@ -79,7 +79,12 @@ pub(super) fn SecuritySection(
                 }
                 Err(e) => {
                     code.set(String::new());
-                    finish(Some(Err(security_error(&e.to_string()))));
+                    let raw = e.to_string();
+                    // The server dropped the pending secret: this QR is dead.
+                    if clean_error(&raw) == "no totp enrollment pending" {
+                        enrollment.set(None);
+                    }
+                    finish(Some(Err(security_error(&raw))));
                 }
             }
         });
@@ -91,6 +96,9 @@ pub(super) fn SecuritySection(
         }
         spawn(async move {
             let result = step_up.run(disable_totp).await;
+            if matches!(result, Some(Ok(()))) {
+                codes.set(Vec::new());
+            }
             finish(result.map(|r| r.map(|()| "App autenticador desativado".into())));
         });
     };
@@ -101,6 +109,9 @@ pub(super) fn SecuritySection(
         }
         spawn(async move {
             let result = step_up.run(|| remove_passkey(id.clone())).await;
+            if matches!(result, Some(Ok(()))) {
+                codes.set(Vec::new());
+            }
             finish(result.map(|r| r.map(|()| "Passkey removida".into())));
         });
     };
@@ -123,6 +134,8 @@ pub(super) fn SecuritySection(
             match passkey_register_finish(started.challenge_id, label, credential).await {
                 Ok(result) => {
                     name.set(String::new());
+                    // The server drops a pending TOTP secret with a new passkey.
+                    enrollment.set(None);
                     if !result.recovery_codes.is_empty() {
                         codes.set(result.recovery_codes);
                     }
@@ -216,6 +229,9 @@ pub(super) fn SecuritySection(
                                     class: INPUT,
                                     r#type: "text",
                                     placeholder: "1Password",
+                                    // The server's limit, checked only after the
+                                    // authenticator has saved the passkey.
+                                    maxlength: "60",
                                     aria_label: "Nome da passkey",
                                     autocomplete: "off",
                                     value: "{name}",

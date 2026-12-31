@@ -142,7 +142,8 @@ fn StepUpForm(email: String) -> Element {
                 if let Some(message) = error() {
                     p { class: "text-[0.8rem] text-[var(--error)]", role: "alert", "{message}" }
                 }
-                button { class: LINK, r#type: "button", onclick: move |_| step_up.answer(false), "Cancelar" }
+                // Not while a request runs: the server could still accept it.
+                button { class: LINK, r#type: "button", disabled: busy(), onclick: move |_| step_up.answer(false), "Cancelar" }
             }
         }
     }
