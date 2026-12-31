@@ -346,8 +346,39 @@ pub async fn chunk_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<ChunkResponse>, HandlerError> {
-    let owner = signed_in(&state, &headers).await?;
-    let (id, entry) = lookup(&state, &raw_id, &owner)?;
+    let mut body = Some(body);
+    let result = store_chunk(&state, &raw_id, index, &headers, &mut body).await;
+    if let Some(unread) = body {
+        // Answering while a large body is still unread makes the server drop
+        // the connection, and the browser then sees a network error instead
+        // of the answer. Read (and throw away) up to one chunk first.
+        drain(unread, state.uploads.chunk_size() as u64).await;
+    }
+    result
+}
+
+/// Reads and discards up to `max` bytes of `body`.
+async fn drain(body: Body, max: u64) {
+    let mut stream = body.into_data_stream();
+    let mut seen = 0u64;
+    while let Some(Ok(part)) = stream.next().await {
+        seen += part.len() as u64;
+        if seen > max {
+            break;
+        }
+    }
+}
+
+/// [`chunk_handler`] proper; takes `body` out of its slot only when it reads it.
+async fn store_chunk(
+    state: &AppState,
+    raw_id: &str,
+    index: u64,
+    headers: &HeaderMap,
+    body: &mut Option<Body>,
+) -> Result<Json<ChunkResponse>, HandlerError> {
+    let owner = signed_in(state, headers).await?;
+    let (id, entry) = lookup(state, raw_id, &owner)?;
     let mut session = entry.lock().await;
     if session.writer.is_none() {
         return Err(not_found());
@@ -359,6 +390,7 @@ pub async fn chunk_handler(
         .and_then(|v| v.parse().ok());
 
     if index + 1 == session.next_index && declared_len.is_some() && declared_len == session.last_chunk_len {
+        // Its bytes are read and dropped by `chunk_handler`.
         session.last_activity = Instant::now();
         return Ok(Json(ChunkResponse { received: session.received }));
     }
@@ -389,10 +421,13 @@ pub async fn chunk_handler(
 
     if declared_len.is_some_and(|len| len > limit) {
         let err = over_limit(&session);
-        discard(&state, id, &mut session).await;
+        discard(state, id, &mut session).await;
         return Err(err);
     }
 
+    let Some(body) = body.take() else {
+        return Err(internal("chunk body already read"));
+    };
     let over = Arc::new(AtomicBool::new(false));
     let broken = Arc::new(AtomicBool::new(false));
     let stream: ByteStream<'static> = {
@@ -428,7 +463,7 @@ pub async fn chunk_handler(
         }
         Err(_) if over.load(Ordering::Relaxed) => {
             let err = over_limit(&session);
-            discard(&state, id, &mut session).await;
+            discard(state, id, &mut session).await;
             Err(err)
         }
         Err(e) if broken.load(Ordering::Relaxed) => {
@@ -438,7 +473,7 @@ pub async fn chunk_handler(
             Err((StatusCode::BAD_REQUEST, "chunk upload interrupted, send it again".to_owned()))
         }
         Err(e) => {
-            discard(&state, id, &mut session).await;
+            discard(state, id, &mut session).await;
             Err(internal(e))
         }
     }

@@ -899,6 +899,36 @@ async fn resending_the_last_stored_chunk_is_acknowledged() {
     assert_eq!(stored, data);
 }
 
+/// A body whose bytes count into `pulled` as the server reads them.
+fn counted_body(data: Vec<u8>, pulled: Arc<std::sync::atomic::AtomicUsize>) -> Body {
+    use futures_util::StreamExt as _;
+    let parts: Vec<Bytes> = data.chunks(100).map(Bytes::copy_from_slice).collect();
+    Body::from_stream(futures_util::stream::iter(parts).map(move |b| {
+        pulled.fetch_add(b.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(b)
+    }))
+}
+
+#[tokio::test]
+async fn early_chunk_answers_read_the_body_first() {
+    // Answering before reading a big body makes the server drop the
+    // connection, and the browser sees a network error instead.
+    let (app, db, _router, _dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_drain@example.com").await;
+    let data = payload(2000);
+    let id = start_chunked(&app, &cookie, "a.bin", 2000).await;
+    let (status, _) = send(&app, chunk_request(Some(&cookie), &id, 0, &data[..1000])).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (index, expected) in [(0, StatusCode::OK), (5, StatusCode::CONFLICT)] {
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = counted_body(data[..1000].to_vec(), pulled.clone());
+        let (status, _) = send(&app, chunk_request_body(Some(&cookie), &id, index, Some(1000), body)).await;
+        assert_eq!(status, expected);
+        assert_eq!(pulled.load(std::sync::atomic::Ordering::SeqCst), 1000, "index {index}: body read");
+    }
+}
+
 #[tokio::test]
 async fn chunked_abort_removes_the_session_and_temp_file() {
     let (app, db, _router, dir) = setup().await;
