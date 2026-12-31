@@ -119,6 +119,36 @@ fn upload_keeps_multipart_but_checks_origin() {
 }
 
 #[test]
+fn chunked_upload_accepts_octet_stream_only_on_chunk_puts() {
+    let chunk = "/api/upload/chunked/2f6b7c1e-0000-4000-8000-000000000000/0";
+    let octet = headers(&[("origin", APP), ("content-type", "application/octet-stream")]);
+    assert_eq!(check(&Method::PUT, chunk, &octet, &cfg()), Ok(()));
+    // Other body types on the chunk path are refused...
+    let text = headers(&[("origin", APP), ("content-type", "text/plain")]);
+    assert_eq!(check(&Method::PUT, chunk, &text, &cfg()), Err(CsrfRejection::BadContentType));
+    // ...and octet-stream is refused everywhere else under /api/.
+    for (method, path) in [
+        (Method::POST, "/api/upload/chunked"),
+        (Method::POST, "/api/upload/chunked/2f6b7c1e-0000-4000-8000-000000000000/complete"),
+        (Method::POST, "/api/upload"),
+        (Method::POST, SERVER_FN),
+        (Method::PUT, "/api/other/thing"),
+    ] {
+        assert_eq!(check(&method, path, &octet, &cfg()), Err(CsrfRejection::BadContentType), "{method} {path}");
+    }
+    // The JSON start request and the body-less complete/abort calls pass.
+    let json = headers(&[("origin", APP), ("content-type", "application/json")]);
+    assert_eq!(check(&Method::POST, "/api/upload/chunked", &json, &cfg()), Ok(()));
+    let bare = headers(&[("origin", APP)]);
+    let complete = "/api/upload/chunked/2f6b7c1e-0000-4000-8000-000000000000/complete";
+    assert_eq!(check(&Method::POST, complete, &bare, &cfg()), Ok(()));
+    assert_eq!(check(&Method::DELETE, "/api/upload/chunked/2f6b7c1e-0000-4000-8000-000000000000", &bare, &cfg()), Ok(()));
+    // Origin rules are unchanged.
+    let evil = headers(&[("origin", "https://evil.example"), ("content-type", "application/octet-stream")]);
+    assert_eq!(check(&Method::PUT, chunk, &evil, &cfg()), Err(CsrfRejection::ForeignOrigin));
+}
+
+#[test]
 fn websocket_upgrade_checks_origin() {
     let ws = "/ws/signal/2f6b7c1e-0000-4000-8000-000000000000";
     let evil = headers(&[("origin", "https://evil.example"), ("upgrade", "websocket")]);

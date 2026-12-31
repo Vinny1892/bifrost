@@ -16,7 +16,12 @@ use object_store::{aws::AmazonS3Builder, path::Path as OsPath, ObjectStore, Writ
 
 use crate::server::config::S3StorageConfig;
 
-use super::{ByteStream, StorageBackend, StorageError};
+use super::{ByteStream, StorageBackend, StorageError, UploadWriter};
+
+/// Size of every multipart part but the last (R2 wants them all equal).
+const PART_SIZE: usize = 8 * 1024 * 1024;
+/// Parts uploaded concurrently per object.
+const MAX_IN_FLIGHT: usize = 4;
 
 /// Storage backend that reads and writes objects to an S3-compatible bucket.
 pub struct S3Storage {
@@ -102,9 +107,6 @@ impl StorageBackend for S3Storage {
         mut stream: ByteStream<'_>,
         max_bytes: Option<u64>,
     ) -> Result<u64, StorageError> {
-        const PART_SIZE: usize = 8 * 1024 * 1024;
-        const MAX_IN_FLIGHT: usize = 4;
-
         let path = OsPath::from(key);
         let upload = self
             .store
@@ -172,5 +174,76 @@ impl StorageBackend for S3Storage {
             Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(StorageError::Other(e.to_string())),
         }
+    }
+
+    async fn begin_upload(&self, key: &str) -> Result<Box<dyn UploadWriter>, StorageError> {
+        let path = OsPath::from(key);
+        let upload = self
+            .store
+            .put_multipart(&path)
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        Ok(Box::new(S3UploadWriter {
+            writer: WriteMultipart::new_with_chunk_size(upload, PART_SIZE),
+            len: 0,
+        }))
+    }
+}
+
+/// Chunked upload as one S3 multipart upload. `WriteMultipart` re-cuts the
+/// chunks into equal 8 MiB parts, so chunk sizes do not need to match parts.
+struct S3UploadWriter {
+    writer: WriteMultipart,
+    len: u64,
+}
+
+#[async_trait]
+impl UploadWriter for S3UploadWriter {
+    async fn write_chunk(&mut self, mut chunk: ByteStream<'_>) -> Result<u64, StorageError> {
+        // Bytes handed to the multipart writer cannot be taken back, so the
+        // chunk is read whole first: a broken connection then changes
+        // nothing, and the chunk can be sent again. Chunks are capped by the
+        // caller (32 MiB), which bounds this buffer.
+        let mut parts = Vec::new();
+        while let Some(part) = chunk.next().await {
+            parts.push(part?);
+        }
+        let mut written = 0u64;
+        for part in parts {
+            self.writer
+                .wait_for_capacity(MAX_IN_FLIGHT)
+                .await
+                .map_err(|e| StorageError::Other(e.to_string()))?;
+            written += part.len() as u64;
+            self.writer.put(part);
+        }
+        self.len += written;
+        Ok(written)
+    }
+
+    async fn finish(self: Box<Self>) -> Result<u64, StorageError> {
+        let Self { mut writer, len } = *self;
+        // `finish` only aborts the multipart when the final "complete" call
+        // fails; a part that failed in the background would leave an orphan.
+        // Wait for every part here, and abort ourselves if one failed. (The
+        // last, partial part is still sent inside `finish`.)
+        if let Err(e) = writer.wait_for_capacity(0).await {
+            if let Err(abort_err) = writer.abort().await {
+                tracing::warn!("failed to abort multipart upload: {abort_err}");
+            }
+            return Err(StorageError::Other(e.to_string()));
+        }
+        writer
+            .finish()
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))?;
+        Ok(len)
+    }
+
+    async fn abort(self: Box<Self>) -> Result<(), StorageError> {
+        self.writer
+            .abort()
+            .await
+            .map_err(|e| StorageError::Other(e.to_string()))
     }
 }

@@ -178,6 +178,19 @@ impl StorageRouter {
         }
     }
 
+    /// Fails with "storage quota exceeded" unless `user_id`'s quota has room
+    /// for `size` more bytes on top of what the user stores now.
+    pub async fn check_quota(&self, db: &SqlitePool, user_id: &str, size: u64) -> Result<(), StorageError> {
+        let (quota, _, _) = self.resolve_user_config(db, Some(user_id)).await;
+        let used = self.used_bytes(db, Some(user_id), "local").await
+            + self.used_bytes(db, Some(user_id), "s3").await;
+        if quota.has_space(used, size) {
+            Ok(())
+        } else {
+            Err(StorageError::Other("storage quota exceeded".to_owned()))
+        }
+    }
+
     /// Return the backend that stores objects of `kind`, or `None` if that
     /// backend is not configured.
     pub fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn StorageBackend>> {

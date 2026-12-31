@@ -20,8 +20,9 @@
 //! 3. Server-function calls under `/api/` must not carry a non-JSON body
 //!    type: `Content-Type`, when present, must be `application/json` (the
 //!    Dioxus client sends JSON, or no body and no type for zero-argument
-//!    functions). `/api/upload` keeps `multipart/form-data`. This forces a
-//!    preflight on any cross-origin attempt to send a body.
+//!    functions). `/api/upload` keeps `multipart/form-data`, and chunk
+//!    `PUT`s under `/api/upload/chunked/` send `application/octet-stream`.
+//!    This forces a preflight on any cross-origin attempt to send a body.
 //!
 //! Requests without `Origin` and without `Sec-Fetch-Site` come from
 //! non-browser clients (curl, scripts); browsers always send `Origin` on
@@ -38,6 +39,9 @@ use axum::{
 
 /// Path of the multipart upload endpoint (the only `/api/` POST that is not JSON).
 const UPLOAD_PATH: &str = "/api/upload";
+
+/// Prefix of the chunked-upload endpoints; their chunk `PUT`s carry raw bytes.
+const CHUNKED_PREFIX: &str = "/api/upload/chunked/";
 
 /// Why a request was refused. The text is safe to return to the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +158,8 @@ pub fn check(method: &Method, path: &str, headers: &HeaderMap, cfg: &CsrfConfig)
             let mime = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
             let ok = if path == UPLOAD_PATH {
                 mime == "multipart/form-data"
+            } else if *method == Method::PUT && path.starts_with(CHUNKED_PREFIX) {
+                mime == "application/octet-stream"
             } else {
                 mime == "application/json"
             };

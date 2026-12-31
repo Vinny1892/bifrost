@@ -5,6 +5,9 @@
 //! * Expired share links.
 //! * Expired P2P sessions, login sessions and authentication challenges.
 //!
+//! Chunked uploads idle for an hour are aborted by [`run_upload_reaper`],
+//! every five minutes (and on every new chunked upload).
+//!
 //! Start this task once at server startup:
 //!
 //! ```rust,no_run
@@ -25,6 +28,7 @@ use sqlx::SqlitePool;
 use super::{
     auth::purge_expired_user_sessions,
     challenges,
+    chunked::{UploadSessions, IDLE_TIMEOUT},
     sessions::purge_expired_sessions,
     storage::{BackendKind, StorageRouter},
 };
@@ -103,6 +107,19 @@ pub async fn run(db: SqlitePool, router: Arc<StorageRouter>) {
         match challenges::purge_expired(&db).await {
             Ok(n) => tracing::info!("cleanup: removed {n} expired auth challenges"),
             Err(e) => tracing::error!("cleanup: auth challenge purge failed: {e}"),
+        }
+    }
+}
+
+/// Every five minutes, aborts chunked uploads idle for [`IDLE_TIMEOUT`]
+/// (deleting their temp file or S3 multipart upload). Never returns.
+pub async fn run_upload_reaper(uploads: UploadSessions) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+    loop {
+        interval.tick().await;
+        let n = uploads.abort_idle(IDLE_TIMEOUT).await;
+        if n > 0 {
+            tracing::info!("cleanup: aborted {n} idle chunked uploads");
         }
     }
 }

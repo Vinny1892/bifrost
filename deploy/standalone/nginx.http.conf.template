@@ -38,7 +38,7 @@ http {
             root /var/www/certbot;
         }
 
-        # Default for everything; /api/upload overrides it below.
+        # Default for everything; /api/upload and /api/upload/chunked override it below.
         client_max_body_size 1m;
 
         # Multipart upload: streamed straight to the app (no temp file in nginx),
@@ -56,6 +56,24 @@ http {
             client_body_timeout 3600s;
             proxy_send_timeout 3600s;
             proxy_read_timeout 3600s;
+        }
+
+        # Chunked upload (files over 32 MiB): many requests of at most 32 MiB
+        # each, so the per-file MAX_UPLOAD_SIZE does not apply per request.
+        # Rate-limited like the API (chunks are big, so bandwidth bounds the rate).
+        location ^~ /api/upload/chunked {
+            limit_req zone=bifrost_api burst=${NGINX_API_BURST} nodelay;
+            client_max_body_size 33m;
+            proxy_request_buffering off;
+            proxy_pass http://127.0.0.1:${APP_PORT};
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            client_body_timeout 600s;
+            proxy_send_timeout 600s;
+            proxy_read_timeout 600s;
         }
 
         # Dioxus server functions (default `#[server]` prefix is /api).

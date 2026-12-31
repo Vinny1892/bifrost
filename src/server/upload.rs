@@ -26,7 +26,8 @@ use crate::{
     models::UploadResponse,
     server::{
         auth,
-        storage::{ByteStream, StorageError, StorageRouter},
+        chunked::UploadSessions,
+        storage::{BackendKind, ByteStream, StorageBackend, StorageError, StorageRouter},
     },
 };
 
@@ -37,11 +38,13 @@ pub struct AppState {
     pub storage: Arc<StorageRouter>,
     /// Largest accepted file in bytes; `None` = no cap.
     pub max_upload_bytes: Option<u64>,
+    /// Chunked uploads in progress (`/api/upload/chunked`).
+    pub uploads: UploadSessions,
 }
 
-type HandlerError = (StatusCode, String);
+pub(crate) type HandlerError = (StatusCode, String);
 
-fn internal(e: impl std::fmt::Display) -> HandlerError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> HandlerError {
     tracing::error!("upload failed: {e}");
     (StatusCode::INTERNAL_SERVER_ERROR, "upload failed, please try again".to_owned())
 }
@@ -106,7 +109,7 @@ pub async fn upload_handler(
     Err((StatusCode::BAD_REQUEST, "missing `file` field".to_owned()))
 }
 
-fn too_large(max: u64) -> HandlerError {
+pub(crate) fn too_large(max: u64) -> HandlerError {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         format!("file is larger than the {} MB limit", max / (1024 * 1024)),
@@ -114,7 +117,7 @@ fn too_large(max: u64) -> HandlerError {
 }
 
 /// Minimal MIME syntax check (`type/subtype`), so junk never reaches headers.
-mod mime_guard {
+pub(crate) mod mime_guard {
     pub struct Mime;
     impl std::str::FromStr for Mime {
         type Err = ();
@@ -158,14 +161,10 @@ pub(crate) async fn persist_upload(
     let file_id = Uuid::new_v4();
     let key = file_id.to_string();
 
-    let (backend_kind, backend) = state
-        .storage
-        .route_upload(&state.db, user_id, estimated_size)
-        .await
-        .map_err(|e| match e {
-            StorageError::Other(msg) if msg.contains("quota") => (StatusCode::PAYLOAD_TOO_LARGE, msg),
-            other => internal(other),
-        })?;
+    // Open chunked uploads of this user reserve their declared size.
+    let reserved = user_id.map_or(0, |u| state.uploads.reserved_by(u));
+    let (backend_kind, backend) =
+        route_upload(state, user_id, estimated_size.saturating_add(reserved)).await?;
 
     let size = backend
         .put_stream(&key, stream, state.max_upload_bytes)
@@ -175,6 +174,56 @@ pub(crate) async fn persist_upload(
             other => internal(other),
         })?;
 
+    record_upload(
+        state,
+        NewFile { file_id, filename, mime_type, size, backend_kind, user_id },
+        backend.as_ref(),
+    )
+    .await
+}
+
+/// Maps a routing/quota failure: `413` for quota, `500` otherwise.
+pub(crate) fn quota_error(e: StorageError) -> HandlerError {
+    match e {
+        StorageError::Other(msg) if msg.contains("quota") => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+        other => internal(other),
+    }
+}
+
+/// Picks the backend for a new upload of `size` bytes by `user_id`.
+///
+/// `413` when the user's quota has no room for it, `500` on other failures.
+pub(crate) async fn route_upload(
+    state: &AppState,
+    user_id: Option<&str>,
+    size: u64,
+) -> Result<(BackendKind, Arc<dyn StorageBackend>), HandlerError> {
+    state
+        .storage
+        .route_upload(&state.db, user_id, size)
+        .await
+        .map_err(quota_error)
+}
+
+/// A stored object that still needs its `files` row.
+pub(crate) struct NewFile<'a> {
+    pub file_id: Uuid,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub backend_kind: BackendKind,
+    pub user_id: Option<&'a str>,
+}
+
+/// Inserts the `files` row (7-day expiry) for an object already stored
+/// under `file_id` in `backend`. If the insert fails the object is deleted.
+pub(crate) async fn record_upload(
+    state: &AppState,
+    file: NewFile<'_>,
+    backend: &dyn StorageBackend,
+) -> Result<UploadResponse, HandlerError> {
+    let NewFile { file_id, filename, mime_type, size, backend_kind, user_id } = file;
+    let key = file_id.to_string();
     let now = Utc::now();
     let insert = sqlx::query(
         "INSERT INTO files (id, filename, size, mime_type, backend, storage_key, created_at, expires_at, user_id)

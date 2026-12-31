@@ -6,6 +6,7 @@
 //! The router exposes:
 //!
 //! * `POST /api/upload`               — multipart file upload (signed in)
+//! * `/api/upload/chunked[/…]`        — chunked upload of big files (signed in)
 //! * `GET  /f/:file_id`               — streaming file download
 //! * `GET  /share/:token`             — 10-minute share-link download
 //! * `GET  /api/ice-config?session=`  — STUN/TURN servers for a P2P session
@@ -128,6 +129,7 @@ async fn run_server() {
     use dioxus::prelude::{DioxusRouterExt, ServeConfig};
     use server::{
         auth::seed_admin_if_empty,
+        chunked::{self, UploadSessions},
         cleanup,
         config::BifrostConfig,
         db::{init_db, set_global_pool},
@@ -187,6 +189,12 @@ async fn run_server() {
         let backend = LocalStorage::new(&local_cfg.path)
             .await
             .expect("local storage init failed");
+        // Uploads cut off by the last shutdown leave temp files behind.
+        match backend.remove_stale_parts().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("storage: removed {n} unfinished upload temp files"),
+            Err(e) => tracing::warn!("storage: could not sweep unfinished upload temp files: {e}"),
+        }
         Some(Arc::new(backend))
     } else {
         None
@@ -214,6 +222,7 @@ async fn run_server() {
         db: pool.clone(),
         storage: router.clone(),
         max_upload_bytes,
+        uploads: UploadSessions::default(),
     };
 
     let signaling = SignalingState {
@@ -252,6 +261,7 @@ async fn run_server() {
     server::config::set_global(global_cfg);
 
     tokio::spawn(cleanup::run(pool, router));
+    tokio::spawn(cleanup::run_upload_reaper(state.uploads.clone()));
 
     // Multipart framing adds a little on top of the file itself.
     let body_limit = match max_upload_bytes {
@@ -263,6 +273,13 @@ async fn run_server() {
     // the UI is same-origin, and other sites must not call these.
     let api_router: Router = Router::new()
         .route("/api/upload", routing::post(upload_handler).layer(body_limit))
+        // Chunked uploads (files over 32 MiB; Cloudflare refuses requests over
+        // 100 MB). The chunk handler reads the raw body and enforces the chunk
+        // size itself, so no body-limit layer applies to it.
+        .route("/api/upload/chunked", routing::post(chunked::init_handler))
+        .route("/api/upload/chunked/{upload_id}", routing::delete(chunked::abort_handler))
+        .route("/api/upload/chunked/{upload_id}/complete", routing::post(chunked::complete_handler))
+        .route("/api/upload/chunked/{upload_id}/{index}", routing::put(chunked::chunk_handler))
         .route("/f/{file_id}", routing::get(download_handler))
         .route("/share/{token}", routing::get(share_link_handler))
         .route("/healthz", routing::get(health_handler))

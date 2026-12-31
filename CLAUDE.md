@@ -52,7 +52,7 @@ src/
   server/          — server-only modules (cfg(not(target_arch = "wasm32")))
     config.rs      — BifrostConfig: loads bifrost.toml + env-var overrides
     db.rs          — SQLite pool init + global pool accessor
-    storage/       — StorageBackend trait, LocalStorage, S3Storage, StorageRouter
+    storage/       — StorageBackend trait (+ UploadWriter for chunks), LocalStorage, S3Storage, StorageRouter
     auth.rs        — Argon2, login lockout, session cookie, users, password change
     challenges.rs  — short-lived 2FA/passkey challenges (bifrost_mfa cookie, step-up), single use
     totp.rs        — TOTP (RFC 6238), recovery codes, per-user lock, "has a factor?"
@@ -60,12 +60,13 @@ src/
     mfa_policy.rs  — who must use 2FA, factor removal rules, admin / CLI reset
     well_known.rs  — /.well-known/change-password and passkey-endpoints
     upload.rs      — POST /api/upload (streaming, auth, size/quota limits)
+    chunked.rs     — /api/upload/chunked: in-memory sessions, chunk PUTs, complete/abort
     download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
     ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
     integrations.rs — R2/TURN set in Settings: load, test, save (encrypted DB), live reload
     sessions.rs    — P2P session CRUD (create, get, close, purge)
     signaling.rs   — WebRTC relay over WebSocket + SignalingRegistry
-    cleanup.rs     — background task: purge expired files & sessions hourly
+    cleanup.rs     — background task: purge expired files & sessions hourly; idle chunked uploads every 5 min
 migrations/        — sqlx SQL migrations (applied automatically at startup)
   0005_two_factor.sql, 0006_totp_pending_binding.sql — 2FA (TOTP, recovery codes, passkeys, challenges)
 assets/
@@ -95,7 +96,11 @@ an account from an admin.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/upload` | Signed in. Streaming multipart upload → `{ file_id, download_url: "/d/…" }`; 401/411/413 |
+| `POST` | `/api/upload` | Signed in. Streaming multipart upload → `{ file_id, download_url: "/d/…" }`; 401/411/413. The UI uses it for files ≤ 32 MiB; open chunked sessions count against the quota |
+| `POST` | `/api/upload/chunked` | Signed in. Chunked upload for big files (Cloudflare Free refuses requests > 100 MB). JSON `{filename, size, content_type?}` → `{upload_id, chunk_size}` (32 MiB); size/quota checked on the declared `size` (open sessions reserve theirs); 401/400/413, 429 over 3 open sessions per user |
+| `PUT`  | `/api/upload/chunked/{upload_id}/{index}` | Owner only (else 404). One `application/octet-stream` chunk ≤ `chunk_size`, in order from 0 → `{received}`; 409 out of order; 413 over chunk/declared size (aborts); 400 cut-off body (resend the same index); resending the last stored chunk is acknowledged; 408 body idle 30 s / over 10 min (resend); 429 while another chunk PUT of the same user is in flight. At most 6 S3 chunks buffered at once server-wide |
+| `POST` | `/api/upload/chunked/{upload_id}/complete` | Owner only. Exactly `size` bytes arrived (else 400); quota re-checked (413 aborts) → records the file → `{ file_id, download_url }` |
+| `DELETE` | `/api/upload/chunked/{upload_id}` | Owner only. Aborts (temp file / S3 multipart removed) → 204. Sessions are in memory (lost on restart; local `*.part` swept at boot), aborted after 1 h idle |
 | `GET`  | `/f/:file_id` | Signed in. Streams the file (`octet-stream`, attachment, nosniff); browsers without session → `/login?next=` |
 | `GET`  | `/share/:token` | Signed in. Streams the file behind a 10-min token (no redirect to the ID) |
 | `GET`  | `/api/ice-config?session=` | Signed in; ICE servers for a live P2P session (404 otherwise) |
