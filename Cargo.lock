@@ -425,6 +425,7 @@ dependencies = [
  "chrono",
  "dioxus",
  "dotenvy",
+ "futures-channel",
  "futures-util",
  "getrandom 0.3.4",
  "libsqlite3-sys",

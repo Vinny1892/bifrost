@@ -20,6 +20,8 @@ uuid = { version = "1", features = ["v4", "serde", "js"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "1"
 tracing = "0.1"
+# The step-up dialog answers the action waiting for it.
+futures-channel = "0.3"
 
 # WASM-only: enable the JS RNG backend required by uuid v4 in the browser
 [target.'cfg(target_arch = "wasm32")'.dependencies]

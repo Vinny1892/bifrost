@@ -10,6 +10,9 @@ use crate::api::{
 };
 use crate::app::Route;
 use crate::components::passkey::{self, JsError};
+use crate::components::two_factor::{
+    clean_error, js_error, security_error, CodeForm, RecoveryCodes, TotpSecret, ALT_BUTTON, LINK, TEXT,
+};
 use crate::models::{EnrollResult, Role, TotpEnrollmentView};
 
 /// Where the login is.
@@ -63,11 +66,7 @@ impl Flow {
     }
 
     fn fail_js(self, e: JsError) {
-        self.stop(match e {
-            JsError::Cancelled | JsError::Rearm => "Pedido de passkey cancelado",
-            JsError::AlreadyRegistered => "Este autenticador já tem uma passkey desta conta",
-            JsError::Failed => "Não foi possível usar a passkey",
-        });
+        self.stop(js_error(e));
     }
 }
 
@@ -78,28 +77,13 @@ pub(super) enum StepError {
     Message(String),
 }
 
-/// A server error without the wrapper Dioxus puts around it.
-pub(super) fn clean_error(raw: &str) -> String {
-    raw.strip_prefix("error running server function: ")
-        .or_else(|| raw.strip_prefix("ServerFnError: "))
-        .unwrap_or(raw)
-        .trim_end_matches(" (details: None)")
-        .to_string()
-}
-
 /// What to tell the user about a failed second-factor or passkey call.
 pub(super) fn step_error(raw: &str) -> StepError {
-    let message = clean_error(raw);
-    let copy = match message.as_str() {
+    match clean_error(raw).as_str() {
         // A used-up Enroll challenge leaves only "not authenticated".
-        crate::api::LOGIN_EXPIRED | crate::api::NOT_AUTHENTICATED => return StepError::Expired,
-        crate::api::INVALID_CODE => "Código inválido",
-        "passkey verification failed" => "Não foi possível confirmar a passkey",
-        "passkeys unavailable on this host" => "Passkeys não funcionam neste endereço",
-        m if m.starts_with("too many") => "Muitas tentativas, aguarde",
-        _ => return StepError::Message(message),
-    };
-    StepError::Message(copy.to_owned())
+        crate::api::LOGIN_EXPIRED | crate::api::NOT_AUTHENTICATED => StepError::Expired,
+        _ => StepError::Message(security_error(raw)),
+    }
 }
 
 /// Keeps the UI hints (never secrets: the session is an HttpOnly cookie) and
@@ -137,11 +121,6 @@ async fn enter_session(flow: Flow, nav: Navigator) {
     }
 }
 
-const LABEL: &str = "text-[0.75rem] font-medium tracking-[0.2em] uppercase text-[var(--text-muted)]";
-const LINK: &str = "bg-transparent border-0 p-0 cursor-pointer text-left text-[0.75rem] tracking-[0.12em] uppercase text-[var(--text-muted)] hover:text-[var(--accent)] underline";
-pub(super) const ALT_BUTTON: &str = "w-full py-4 px-6 bg-transparent border border-[var(--border)] rounded-[var(--radius)] cursor-pointer text-[0.8rem] tracking-[0.2em] uppercase text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60 disabled:cursor-not-allowed";
-const TEXT: &str = "text-[0.85rem] text-[var(--text-muted)] leading-relaxed";
-
 #[component]
 pub(super) fn ErrorBox(message: Signal<Option<String>>) -> Element {
     let Some(message) = message() else {
@@ -159,81 +138,6 @@ pub(super) fn ErrorBox(message: Signal<Option<String>>) -> Element {
                 path { d: "M8 5v3M8 10.5v.5" }
             }
             span { "{message}" }
-        }
-    }
-}
-
-/// The code input, with the e-mail beside it so password managers know which
-/// account's code to fill.
-#[component]
-fn CodeForm(
-    email: String,
-    code: Signal<String>,
-    /// A recovery code instead of the authenticator's.
-    recovery: bool,
-    busy: Signal<bool>,
-    onsubmit: EventHandler<String>,
-) -> Element {
-    rsx! {
-        form {
-            class: "flex flex-col gap-6",
-            onsubmit: move |evt: Event<FormData>| {
-                evt.prevent_default();
-                let value = code.peek().trim().to_owned();
-                if !value.is_empty() {
-                    onsubmit.call(value);
-                }
-            },
-            input {
-                class: "sr-only",
-                r#type: "text",
-                name: "username",
-                autocomplete: "username",
-                tabindex: "-1",
-                readonly: true,
-                value: "{email}",
-            }
-            div { class: "flex flex-col gap-[0.65rem]",
-                label { class: LABEL, r#for: "l-code",
-                    if recovery { "Código de recuperação" } else { "Código de 6 dígitos" }
-                }
-                // Two elements, so no attribute of one survives on the other.
-                if recovery {
-                    input {
-                        id: "l-code",
-                        class: "login-input",
-                        r#type: "text",
-                        autocomplete: "off",
-                        spellcheck: false,
-                        maxlength: "11",
-                        placeholder: "xxxxx-xxxxx",
-                        value: "{code}",
-                        oninput: move |e| code.set(e.value()),
-                        disabled: busy(),
-                    }
-                } else {
-                    input {
-                        id: "l-code",
-                        class: "login-input",
-                        r#type: "text",
-                        name: "totp",
-                        autocomplete: "one-time-code",
-                        inputmode: "numeric",
-                        pattern: "[0-9]*",
-                        maxlength: "6",
-                        placeholder: "000000",
-                        value: "{code}",
-                        oninput: move |e| code.set(e.value()),
-                        disabled: busy(),
-                    }
-                }
-            }
-            button {
-                class: if busy() { "login-btn login-btn--busy" } else { "login-btn" },
-                r#type: "submit",
-                disabled: busy(),
-                span { class: "login-btn-content", "Confirmar" }
-            }
         }
     }
 }
@@ -302,7 +206,7 @@ pub(super) fn SecondFactor(
                 button { class: ALT_BUTTON, r#type: "button", disabled: (flow.busy)(), onclick: with_passkey, "Usar passkey" }
             }
             if show_code {
-                CodeForm { email: email.clone(), code, recovery: recovery_input, busy: flow.busy, onsubmit: submit }
+                CodeForm { id: "l-code", email: email.clone(), code, recovery: recovery_input, busy: flow.busy, onsubmit: submit }
             }
             ErrorBox { message: flow.error }
             div { class: "flex flex-wrap justify-between gap-4",
@@ -330,7 +234,6 @@ pub(super) fn SecondFactor(
 pub(super) fn Enroll(flow: Flow, email: String, passkeys_here: bool) -> Element {
     let mut enrollment = use_signal(|| Option::<TotpEnrollmentView>::None);
     let mut code = use_signal(String::new);
-    let mut copied = use_signal(|| Option::<bool>::None);
     let nav = use_navigator();
 
     let done = move |result: EnrollResult| {
@@ -370,7 +273,6 @@ pub(super) fn Enroll(flow: Flow, email: String, passkeys_here: bool) -> Element 
             match enroll_totp_begin().await {
                 Ok(view) => {
                     enrollment.set(Some(view));
-                    copied.set(None);
                     let mut busy = flow.busy;
                     busy.set(false);
                 }
@@ -401,31 +303,8 @@ pub(super) fn Enroll(flow: Flow, email: String, passkeys_here: bool) -> Element 
                 button { class: ALT_BUTTON, r#type: "button", disabled: (flow.busy)(), onclick: add_passkey, "Adicionar passkey" }
             }
             if let Some(view) = enrollment() {
-                p { class: TEXT, "Leia o QR code no app autenticador (ou no 1Password) e digite o código gerado." }
-                img {
-                    class: "w-48 h-48 self-center rounded-md bg-white p-2 [image-rendering:pixelated]",
-                    src: "data:image/png;base64,{view.qr_png_base64}",
-                    alt: "QR code do TOTP",
-                }
-                a { class: "text-[0.8rem] text-center text-[var(--accent)] underline", href: "{view.otpauth_url}", "Abrir no app autenticador" }
-                div { class: "flex flex-col gap-2",
-                    span { class: LABEL, "Ou digite a chave" }
-                    code { class: "font-mono text-[0.85rem] text-[var(--text)] break-all select-all", "{view.secret}" }
-                    button {
-                        class: LINK,
-                        r#type: "button",
-                        onclick: move |_| {
-                            let secret = view.secret.clone();
-                            spawn(async move { copied.set(Some(passkey::copy(secret).await)) });
-                        },
-                        match copied() {
-                            Some(true) => "Copiado",
-                            Some(false) => "Não foi possível copiar",
-                            None => "Copiar",
-                        }
-                    }
-                }
-                CodeForm { email: email.clone(), code, recovery: false, busy: flow.busy, onsubmit: confirm }
+                TotpSecret { view }
+                CodeForm { id: "l-code", email: email.clone(), code, recovery: false, busy: flow.busy, onsubmit: confirm }
             } else {
                 button { class: ALT_BUTTON, r#type: "button", disabled: (flow.busy)(), onclick: configure_app, "Configurar app autenticador" }
             }
@@ -438,31 +317,11 @@ pub(super) fn Enroll(flow: Flow, email: String, passkeys_here: bool) -> Element 
 /// The recovery codes, shown this once.
 #[component]
 pub(super) fn Recovery(flow: Flow, codes: Vec<String>) -> Element {
-    let mut copied = use_signal(|| Option::<bool>::None);
     let nav = use_navigator();
-    let all = codes.join("\n");
 
     rsx! {
         div { class: "flex flex-col gap-6 mt-8",
-            p { class: TEXT, "Guarde os códigos de recuperação: cada um vale uma vez e eles não serão mostrados de novo." }
-            ul { class: "grid grid-cols-2 gap-2 list-none p-0 m-0 font-mono text-[0.9rem] text-[var(--text)]",
-                for code in codes.iter() {
-                    li { key: "{code}", "{code}" }
-                }
-            }
-            button {
-                class: ALT_BUTTON,
-                r#type: "button",
-                onclick: move |_| {
-                    let all = all.clone();
-                    spawn(async move { copied.set(Some(passkey::copy(all).await)) });
-                },
-                match copied() {
-                    Some(true) => "Copiados",
-                    Some(false) => "Não foi possível copiar",
-                    None => "Copiar todos",
-                }
-            }
+            RecoveryCodes { codes }
             ErrorBox { message: flow.error }
             button {
                 class: "login-btn",

@@ -4,11 +4,11 @@ use dioxus::prelude::*;
 use dioxus::document::eval;
 
 use super::login_steps::{
-    clean_error, enter, step_error, Enroll, ErrorBox, Flow, Recovery, SecondFactor, Step,
-    StepError, ALT_BUTTON,
+    enter, step_error, Enroll, ErrorBox, Flow, Recovery, SecondFactor, Step, StepError,
 };
 use crate::api::{login_user, passkey_login_finish, passkey_login_start};
 use crate::components::passkey::{self, JsError};
+use crate::components::two_factor::{clean_error, ALT_BUTTON};
 use crate::models::LoginStep;
 
 /// Full-screen login page (outside the Navbar layout): the password, then
@@ -346,7 +346,7 @@ fn passkey_message(e: &ServerFnError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::login_steps::clean_error as clean;
+    use crate::components::two_factor::clean_error as clean;
 
     #[test]
     fn strips_dioxus_wrapper_and_details_suffix() {
