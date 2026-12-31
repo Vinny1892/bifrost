@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 use dioxus::document::eval;
 
 use crate::api::login_user;
+use crate::models::LoginStep;
 use crate::app::Route;
 
 /// Full-screen login page (outside the Navbar layout).
@@ -83,7 +84,13 @@ pub fn Login() -> Element {
         let nav = nav;
         spawn(async move {
             match login_user(email_val, pass_val).await {
-                Ok(resp) => {
+                // Second factor / enrolment: the code screen comes in a later
+                // change; until then say so instead of failing silently.
+                Ok(LoginStep::SecondFactor { .. } | LoginStep::Enroll { .. }) => {
+                    error.set(Some("two-factor sign-in is not available on this screen yet".to_string()));
+                    loading.set(false);
+                }
+                Ok(LoginStep::Session(resp)) => {
                     // The session token is in an HttpOnly cookie set by the
                     // server; localStorage only keeps UI hints (never secrets).
                     #[cfg(target_arch = "wasm32")]

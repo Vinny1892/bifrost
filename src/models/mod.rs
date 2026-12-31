@@ -8,7 +8,12 @@ pub mod auth;
 pub mod file;
 pub mod session;
 
-pub use auth::{LoginResponse, Role, UserInfo, UserSummary};
+pub use auth::{
+    EnrollResult, LoginResponse, LoginStep, Role, SecurityStatus, TotpEnrollmentView, UserInfo,
+    UserSummary,
+};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub use auth::PasskeyInfo;
 pub use file::{FileInfo, ShareLinkResponse, UploadResponse};
 pub use session::CreateSessionResponse;
 #[cfg(feature = "server")]

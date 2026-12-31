@@ -48,6 +48,66 @@ pub struct LoginResponse {
     pub role: Role,
 }
 
+/// What `login_user` answers after a correct password.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "step")]
+pub enum LoginStep {
+    /// Signed in: the session cookie is set.
+    Session(LoginResponse),
+    /// The user has a second factor: finish with a code (or passkey). Only the
+    /// `bifrost_mfa` challenge cookie is set.
+    SecondFactor { email: String, totp: bool, passkey: bool },
+    /// 2FA is required and the user has no factor yet: enrol one first. Only
+    /// the `bifrost_mfa` challenge cookie is set.
+    Enroll { email: String },
+}
+
+/// A TOTP secret waiting for its first code, to add to an authenticator app.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Built by the server; the browser pages that read it come with the 2FA UI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct TotpEnrollmentView {
+    pub otpauth_url: String,
+    /// Base32, for typing in by hand.
+    pub secret: String,
+    /// PNG of the QR code of `otpauth_url`.
+    pub qr_png_base64: String,
+}
+
+/// Result of confirming a TOTP enrolment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Built by the server; the browser pages that read it come with the 2FA UI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct EnrollResult {
+    /// Shown once; empty when the user still had unused codes.
+    pub recovery_codes: Vec<String>,
+    /// `true` when the enrolment finished a login and set the session cookie.
+    pub signed_in: bool,
+}
+
+/// A registered passkey, as listed in Settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Built by the server; the browser pages that read it come with the 2FA UI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// The signed-in user's second factors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Built by the server; the browser pages that read it come with the 2FA UI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct SecurityStatus {
+    pub totp: bool,
+    pub passkeys: Vec<PasskeyInfo>,
+    pub recovery_left: u32,
+    /// Whether the user's role must have a second factor.
+    pub required: bool,
+}
+
 /// Lightweight user info returned by `get_session_user`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[allow(dead_code)]

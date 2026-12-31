@@ -22,6 +22,7 @@ use tower::ServiceExt;
 use bifrost::models::Role;
 use bifrost::server::{
     auth,
+    challenges,
     config::StorageAppConfig,
     db::test_pool,
     download::{download_handler, health_handler, share_link_handler},
@@ -314,6 +315,26 @@ async fn download_without_session_is_refused() {
     let resp = app.oneshot(req).await.unwrap();
     assert!(resp.status().is_redirection());
     assert_eq!(resp.headers().get("location").unwrap(), &format!("/login?next=/f/{id}"));
+}
+
+#[tokio::test]
+async fn download_with_only_mfa_cookie_is_refused() {
+    let (app, db, router, _dir) = setup().await;
+    let user = auth::create_user(&db, "halfway_f@example.com", "correct-horse-battery", Role::User)
+        .await
+        .unwrap();
+    let id = "aaaaaaaa-bb00-0000-0000-000000000012";
+    insert_test_file(&db, id, "secret.pdf", 7).await;
+    set_owner(&db, id, "halfway_f@example.com").await;
+    router.backend_for(BackendKind::Local).unwrap().put(id, Bytes::from("x")).await.unwrap();
+
+    // A pending second-factor challenge of the owner is not a session.
+    let challenge = challenges::create(&db, challenges::ChallengeKind::Mfa, Some(&user.id), "{}")
+        .await
+        .unwrap();
+    let cookie = format!("{}={challenge}", challenges::MFA_COOKIE);
+    let resp = app.oneshot(get_request(&format!("/f/{id}"), Some(&cookie))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

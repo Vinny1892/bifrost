@@ -10,7 +10,7 @@ use argon2::{
     Argon2,
 };
 use chrono::{Duration, Utc};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::models::auth::{LoginResponse, Role, UserInfo, UserSummary};
@@ -123,12 +123,25 @@ static FAILURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
 static DUMMY_HASH: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| hash_password(&random_password(24)).expect("dummy hash"));
 
-fn is_locked_out(key: &str) -> bool {
+/// The e-mail as typed, normalised the way failures are counted under.
+pub(crate) fn email_key(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+/// Lockout key: per (e-mail, client IP); the e-mail alone without an IP.
+pub(crate) fn failure_key(email_key: &str, client_ip: Option<&str>) -> String {
+    match client_ip {
+        Some(ip) => format!("{email_key}|{ip}"),
+        None => email_key.to_owned(),
+    }
+}
+
+pub(crate) fn is_locked_out(key: &str) -> bool {
     let map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     matches!(map.get(key), Some((n, since)) if *n >= MAX_FAILURES && since.elapsed() < LOCKOUT_WINDOW)
 }
 
-fn record_failure(key: &str) {
+pub(crate) fn record_failure(key: &str) {
     let mut map = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(key.to_owned()).or_insert((0, std::time::Instant::now()));
     if entry.1.elapsed() >= LOCKOUT_WINDOW {
@@ -141,7 +154,7 @@ fn record_failure(key: &str) {
     }
 }
 
-fn clear_failures(key: &str) {
+pub(crate) fn clear_failures(key: &str) {
     FAILURES.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
 }
 
@@ -250,30 +263,47 @@ async fn hash_password_bounded(password: String) -> Result<String> {
     tokio::task::spawn_blocking(move || hash_password(&password)).await?
 }
 
-/// [`login_from`] without a proxy-reported client IP (local runs, tests).
-#[allow(dead_code)]
-pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
-    login_from(pool, email, password, None).await
+/// What a correct password leads to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginOutcome {
+    /// No second factor and none required: a session was created.
+    Session(LoginResponse),
+    /// The user has a second factor; no session yet.
+    NeedsFactor { user_id: String, email: String, totp: bool, passkey: bool },
+    /// 2FA is required for the user's role and they have no factor; no session.
+    NeedsEnrollment { user_id: String, email: String },
 }
 
-/// Validates credentials and creates a session token valid for [`SESSION_HOURS`].
+/// [`login_from`] without a proxy-reported client IP, for tests and local
+/// tools: fails unless the password alone signs the user in.
+#[allow(dead_code)]
+pub async fn login(pool: &SqlitePool, email: &str, password: &str) -> Result<LoginResponse> {
+    match login_from(pool, email, password, None).await? {
+        LoginOutcome::Session(resp) => Ok(resp),
+        _ => Err(anyhow!("second factor required")),
+    }
+}
+
+/// Validates credentials and decides the next step: a user with a second
+/// factor → [`LoginOutcome::NeedsFactor`]; else, if their role requires 2FA →
+/// [`LoginOutcome::NeedsEnrollment`]; else a session valid for
+/// [`SESSION_HOURS`] is created.
 ///
 /// Errors with `"invalid credentials"` on a wrong e-mail or password and with
 /// `"too many attempts"` after [`MAX_FAILURES`] failures for the same e-mail
 /// from the same `client_ip`. The lockout is per (e-mail, client IP) so an
 /// anonymous attacker can't lock the real owner out from every other address;
-/// without a client IP it falls back to the e-mail alone.
+/// without a client IP it falls back to the e-mail alone. The failure count is
+/// only cleared once a session is issued: a correct password followed by wrong
+/// codes keeps counting.
 pub async fn login_from(
     pool: &SqlitePool,
     email: &str,
     password: &str,
     client_ip: Option<&str>,
-) -> Result<LoginResponse> {
-    let email_key = email.trim().to_lowercase();
-    let key = match client_ip {
-        Some(ip) => format!("{email_key}|{ip}"),
-        None => email_key.clone(),
-    };
+) -> Result<LoginOutcome> {
+    let email_key = email_key(email);
+    let key = failure_key(&email_key, client_ip);
     let key = key.as_str();
     if is_locked_out(key) {
         return Err(anyhow!("too many attempts"));
@@ -297,35 +327,107 @@ pub async fn login_from(
             return Err(anyhow!("invalid credentials"));
         }
     };
-    clear_failures(key);
 
     let role_str: String = row.get("role");
     let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
     let user_id: String = row.get("id");
     let email_out: String = row.get("email");
 
+    let (totp, passkey): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM user_totp WHERE user_id = ?1 AND confirmed_at IS NOT NULL), \
+                EXISTS (SELECT 1 FROM passkeys WHERE user_id = ?1)",
+    )
+    .bind(&user_id)
+    .fetch_one(pool)
+    .await?;
+    if totp || passkey {
+        return Ok(LoginOutcome::NeedsFactor { user_id, email: email_out, totp, passkey });
+    }
+    if super::mfa_policy::required_for(pool, role).await? {
+        return Ok(LoginOutcome::NeedsEnrollment { user_id, email: email_out });
+    }
+
+    let resp = create_session(pool, &user_id).await?;
+    clear_failures(key);
+    Ok(LoginOutcome::Session(resp))
+}
+
+/// SQL condition on `users u`: the user has a confirmed TOTP or a passkey.
+const HAS_FACTOR: &str = "(EXISTS (SELECT 1 FROM user_totp t \
+                                   WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL) \
+                           OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id))";
+
+/// Creates a session for `user_id`, valid for [`SESSION_HOURS`]. Fails with
+/// `"user not found"` when the user does not exist.
+pub async fn create_session(pool: &SqlitePool, user_id: &str) -> Result<LoginResponse> {
+    let mut conn = pool.acquire().await?;
+    insert_session(&mut conn, user_id, false).await
+}
+
+/// Creates a session at the end of a second-factor login or enrolment, only
+/// if the user still exists and still has a factor (checked in the INSERT
+/// itself, so a concurrent admin reset or deletion leaves no session behind).
+/// With `revoke_others`, the user's other sessions are deleted first, in the
+/// same transaction. Fails with `"user not found"` when nothing was created.
+pub(crate) async fn create_session_with_factor(
+    pool: &SqlitePool,
+    user_id: &str,
+    revoke_others: bool,
+) -> Result<LoginResponse> {
+    let mut tx = pool.begin().await?;
+    if revoke_others {
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let resp = insert_session(&mut tx, user_id, true).await?;
+    tx.commit().await?;
+    Ok(resp)
+}
+
+/// Deletes every session of `user_id` except `keep_token`.
+pub(crate) async fn revoke_other_sessions(pool: &SqlitePool, user_id: &str, keep_token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ? AND token != ?")
+        .bind(user_id)
+        .bind(keep_token)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn insert_session(
+    db: &mut SqliteConnection,
+    user_id: &str,
+    require_factor: bool,
+) -> Result<LoginResponse> {
     let token = new_token();
     let now = Utc::now();
     let expires_at = (now + Duration::hours(SESSION_HOURS)).to_rfc3339();
-
-    sqlx::query(
-        "INSERT INTO user_sessions (token, user_id, created_at, expires_at)
-         VALUES (?, ?, ?, ?)",
-    )
+    let condition = if require_factor { HAS_FACTOR } else { "1" };
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO user_sessions (token, user_id, created_at, expires_at) \
+         SELECT ?, u.id, ?, ? FROM users u WHERE u.id = ? AND {condition}"
+    ))
     .bind(&token)
-    .bind(&user_id)
     .bind(now.to_rfc3339())
     .bind(&expires_at)
-    .execute(pool)
+    .bind(user_id)
+    .execute(&mut *db)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(anyhow!("user not found"));
+    }
 
-    tracing::info!(email = %email_out, role = %role_str, "user logged in");
-
-    Ok(LoginResponse {
-        token,
-        email: email_out,
-        role,
-    })
+    let row = sqlx::query("SELECT email, role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(&mut *db)
+        .await?;
+    let role_str: String = row.get("role");
+    let role = role_str.parse::<Role>().map_err(|e| anyhow!(e))?;
+    let email: String = row.get("email");
+    tracing::info!(email = %email, role = %role_str, "user logged in");
+    Ok(LoginResponse { token, email, role })
 }
 
 /// 256 random bits, hex-encoded.
@@ -672,6 +774,31 @@ mod tests {
 
         let info = validate_session(&pool, &resp.token).await.unwrap();
         assert_eq!(info.email, "user@test.com");
+    }
+
+    #[tokio::test]
+    async fn session_after_factor_needs_user_and_factor() {
+        let pool = test_pool().await;
+        let user = create_user(&pool, "f@test.com", "long-password-1", Role::User).await.unwrap();
+        let old = create_session(&pool, &user.id).await.unwrap();
+
+        // No factor (e.g. an admin reset raced the login): no session.
+        let err = create_session_with_factor(&pool, &user.id, true).await.unwrap_err();
+        assert_eq!(err.to_string(), "user not found");
+        assert!(validate_session(&pool, &old.token).await.is_ok(), "rolled back");
+        assert!(create_session_with_factor(&pool, "gone", false).await.is_err());
+
+        sqlx::query("INSERT INTO user_totp (user_id, secret, confirmed_at) VALUES (?, 'X', 'now')")
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let kept = create_session_with_factor(&pool, &user.id, false).await.unwrap();
+        assert!(validate_session(&pool, &old.token).await.is_ok());
+        let fresh = create_session_with_factor(&pool, &user.id, true).await.unwrap();
+        assert!(validate_session(&pool, &fresh.token).await.is_ok());
+        assert!(validate_session(&pool, &old.token).await.is_err(), "others revoked");
+        assert!(validate_session(&pool, &kept.token).await.is_err(), "others revoked");
     }
 
     #[tokio::test]

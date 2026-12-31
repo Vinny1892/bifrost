@@ -17,12 +17,26 @@
 use dioxus::prelude::*;
 
 use crate::models::{
-    AppConfigEntry, CreateSessionResponse, FileInfo, IntegrationStatus, LoginResponse,
-    ShareLinkResponse, UserInfo, UserSummary,
+    AppConfigEntry, CreateSessionResponse, EnrollResult, FileInfo, IntegrationStatus,
+    LoginResponse, LoginStep, SecurityStatus, ShareLinkResponse, TotpEnrollmentView, UserInfo,
+    UserSummary,
 };
 
 /// Message returned when the request carries no valid session.
 pub const NOT_AUTHENTICATED: &str = "not authenticated";
+
+/// Message returned when the pending second-factor / enrolment challenge is
+/// missing, expired, used up or no longer applies: start over at the password.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const LOGIN_EXPIRED: &str = "login expired";
+
+/// Message returned for a wrong TOTP or recovery code.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const INVALID_CODE: &str = "invalid code";
+
+/// Message returned when a sensitive action needs a fresh second factor.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const STEP_UP_REQUIRED: &str = "step-up required";
 
 /// Message returned when a signed-in non-admin calls an admin function.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -34,7 +48,7 @@ mod guard {
     use dioxus::prelude::ServerFnError;
 
     use crate::models::{Role, UserInfo};
-    use crate::server::{auth, db::global_pool};
+    use crate::server::{auth, challenges, db::global_pool};
 
     /// Logs `e` and returns a generic error for the client.
     pub fn internal(e: impl std::fmt::Display) -> ServerFnError {
@@ -102,43 +116,315 @@ mod guard {
     pub fn cookie_secure() -> bool {
         crate::server::config::global().server.cookie_secure()
     }
+
+    /// `429` for a locked-out login (password or code).
+    pub fn locked_out() -> ServerFnError {
+        too_many("too many failed attempts, try again in 15 minutes")
+    }
+
+    /// The live challenge of `kind` named by the `bifrost_mfa` cookie, with
+    /// its user id and the normalised e-mail it was started with; `401
+    /// "login expired"` otherwise.
+    pub async fn pending_challenge(
+        headers: &HeaderMap,
+        kind: challenges::ChallengeKind,
+    ) -> Result<Pending, ServerFnError> {
+        let expired = || unauthorized(super::LOGIN_EXPIRED);
+        let id = challenges::mfa_from_headers(headers).ok_or_else(expired)?;
+        let challenge = challenges::get(global_pool(), &id, kind)
+            .await
+            .map_err(|_| expired())?;
+        let user_id = challenge.user_id.ok_or_else(expired)?;
+        let email_key = serde_json::from_str::<serde_json::Value>(&challenge.state_json)
+            .ok()
+            .and_then(|v| v.get("email")?.as_str().map(str::to_owned))
+            .ok_or_else(expired)?;
+        Ok(Pending { id, user_id, email_key })
+    }
+
+    /// A pending `Mfa` / `Enroll` challenge.
+    pub struct Pending {
+        pub id: String,
+        pub user_id: String,
+        /// Lower-cased, trimmed e-mail typed at the password step: the key of
+        /// the per-(e-mail, IP) failure counter.
+        pub email_key: String,
+    }
+
+    /// Who is enrolling a factor: a signed-in user (Settings) or a login that
+    /// must enrol before it gets a session.
+    pub enum Enroller {
+        Session { user: UserInfo, token: String },
+        Challenge(Pending),
+    }
+
+    /// A valid session wins; otherwise an `Enroll` challenge cookie; else `401`.
+    pub async fn enroller(headers: &HeaderMap) -> Result<Enroller, ServerFnError> {
+        if let Some(token) = auth::token_from_headers(headers) {
+            if let Ok(user) = auth::validate_session(global_pool(), &token).await {
+                return Ok(Enroller::Session { user, token });
+            }
+        }
+        if challenges::mfa_from_headers(headers).is_some() {
+            if let Ok(p) = pending_challenge(headers, challenges::ChallengeKind::Enroll).await {
+                return Ok(Enroller::Challenge(p));
+            }
+        }
+        Err(unauthorized(super::NOT_AUTHENTICATED))
+    }
 }
 
 // ── Authentication ────────────────────────────────────────────────────────────
 
-/// Validates `email` + `password`, starts a session and sets the session cookie.
+/// Validates `email` + `password`. Without a second factor (and none
+/// required) it starts a session and sets the session cookie; otherwise it
+/// only sets the `bifrost_mfa` challenge cookie and says what comes next.
 ///
-/// The returned [`LoginResponse::token`] is always empty: the token lives only
+/// A returned [`LoginResponse::token`] is always empty: the token lives only
 /// in the HttpOnly cookie.
 #[server]
-pub async fn login_user(email: String, password: String) -> Result<LoginResponse, ServerFnError> {
+pub async fn login_user(email: String, password: String) -> Result<LoginStep, ServerFnError> {
+    use crate::server::{auth, challenges, challenges::ChallengeKind, db::global_pool};
+
     let headers = guard::headers().await?;
-    if !crate::server::auth::login_allowed(&headers) {
+    if !auth::login_allowed(&headers) {
         return Err(guard::too_many("too many login attempts, try again in a minute"));
     }
 
-    let client_ip = crate::server::auth::client_ip(&headers);
-    let resp = crate::server::auth::login_from(
-        crate::server::db::global_pool(),
-        &email,
-        &password,
-        client_ip.as_deref(),
-    )
-    .await
-    .map_err(|e| match e.to_string().as_str() {
-        "invalid credentials" => guard::unauthorized("invalid email or password"),
-        "too many attempts" => guard::too_many("too many failed attempts, try again in 15 minutes"),
-        _ => guard::internal(e),
-    })?;
+    let client_ip = auth::client_ip(&headers);
+    let outcome = auth::login_from(global_pool(), &email, &password, client_ip.as_deref())
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "invalid credentials" => guard::unauthorized("invalid email or password"),
+            "too many attempts" => guard::locked_out(),
+            _ => guard::internal(e),
+        })?;
 
-    guard::set_cookie(crate::server::auth::session_cookie(
-        &resp.token,
-        guard::cookie_secure(),
-    ));
+    // The challenge remembers the e-mail as typed (normalised) so wrong codes
+    // count against the same (e-mail, IP) lockout as wrong passwords.
+    let state = serde_json::json!({ "email": auth::email_key(&email) }).to_string();
+    let (kind, user_id, step) = match outcome {
+        auth::LoginOutcome::Session(resp) => {
+            guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
+            return Ok(LoginStep::Session(LoginResponse {
+                token: String::new(),
+                ..resp
+            }));
+        }
+        auth::LoginOutcome::NeedsFactor { user_id, email, totp, passkey } => (
+            ChallengeKind::Mfa,
+            user_id,
+            LoginStep::SecondFactor { email, totp, passkey },
+        ),
+        auth::LoginOutcome::NeedsEnrollment { user_id, email } => {
+            (ChallengeKind::Enroll, user_id, LoginStep::Enroll { email })
+        }
+    };
+    let id = challenges::create(global_pool(), kind, Some(&user_id), &state)
+        .await
+        .map_err(guard::internal)?;
+    guard::set_cookie(challenges::mfa_cookie(&id, guard::cookie_secure()));
+    Ok(step)
+}
 
+/// Finishes a login with a TOTP code or a recovery code; sets the session
+/// cookie. A wrong code counts against the challenge (5 → gone) and against
+/// the per-(e-mail, IP) lockout.
+#[server]
+pub async fn verify_second_factor(code: String) -> Result<LoginResponse, ServerFnError> {
+    use crate::server::{auth, challenges, challenges::ChallengeKind, db::global_pool, totp};
+
+    let headers = guard::headers().await?;
+    let pending = guard::pending_challenge(&headers, ChallengeKind::Mfa).await?;
+    let client_ip = auth::client_ip(&headers);
+    let key = auth::failure_key(&pending.email_key, client_ip.as_deref());
+    if auth::is_locked_out(&key) {
+        return Err(guard::locked_out());
+    }
+
+    let pool = global_pool();
+    let code = code.trim();
+    let ok = if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        match totp::verify(pool, &pending.user_id, code, now).await {
+            Ok(ok) => ok,
+            Err(e) if e.to_string() == "too many attempts" => return Err(guard::locked_out()),
+            Err(e) => return Err(guard::internal(e)),
+        }
+    } else {
+        // Recovery codes have no throttle of their own: the challenge and
+        // the lockout below are what limit guessing.
+        totp::use_recovery_code(pool, &pending.user_id, code)
+            .await
+            .map_err(guard::internal)?
+    };
+    if !ok {
+        challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
+        auth::record_failure(&key);
+        return Err(guard::unauthorized(INVALID_CODE));
+    }
+
+    // Single use: only one concurrent finisher gets the challenge.
+    let challenge = challenges::take(pool, &pending.id, ChallengeKind::Mfa)
+        .await
+        .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+    if challenge.user_id.as_deref() != Some(pending.user_id.as_str()) {
+        return Err(guard::unauthorized(LOGIN_EXPIRED));
+    }
+    let resp = auth::create_session_with_factor(pool, &pending.user_id, false)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "user not found" => guard::unauthorized(LOGIN_EXPIRED),
+            _ => guard::internal(e),
+        })?;
+    auth::clear_failures(&key);
+    // One Set-Cookie per response: the stale `bifrost_mfa` expires by itself.
+    guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
     Ok(LoginResponse {
         token: String::new(),
         ..resp
+    })
+}
+
+/// Starts a TOTP enrolment: from Settings (signed in), or from a login that
+/// must enrol first (`Enroll` challenge cookie).
+#[server]
+pub async fn enroll_totp_begin() -> Result<TotpEnrollmentView, ServerFnError> {
+    use crate::server::{db::global_pool, totp};
+
+    let headers = guard::headers().await?;
+    let pool = global_pool();
+    let (user_id, email) = match guard::enroller(&headers).await? {
+        guard::Enroller::Session { user, .. } => {
+            // Adding a factor when one exists needs a fresh second factor.
+            // Task 6 relaxes this to "unless a fresh step-up exists"; until
+            // then it is a hard refusal.
+            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
+                return Err(guard::forbidden(STEP_UP_REQUIRED));
+            }
+            (user.id, user.email)
+        }
+        guard::Enroller::Challenge(pending) => {
+            // Only the password was proven: never add to an existing factor.
+            if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
+                return Err(guard::unauthorized(LOGIN_EXPIRED));
+            }
+            let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+                .bind(&pending.user_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(guard::internal)?
+                .ok_or_else(|| guard::unauthorized(LOGIN_EXPIRED))?;
+            (pending.user_id, email)
+        }
+    };
+    let e = totp::begin(pool, &user_id, &email)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "totp already enabled" => ServerFnError::new("totp already enabled"),
+            _ => guard::internal(e),
+        })?;
+    Ok(TotpEnrollmentView {
+        otpauth_url: e.otpauth_url,
+        secret: e.secret_base32,
+        qr_png_base64: e.qr_png_base64,
+    })
+}
+
+/// Confirms the pending TOTP with a current code. The user's other sessions
+/// are signed out. On the enrolment-at-login path it also starts the session
+/// (`signed_in: true`) and sets the session cookie.
+#[server]
+pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnError> {
+    use crate::server::{auth, challenges, challenges::ChallengeKind, db::global_pool, totp};
+
+    let headers = guard::headers().await?;
+    let pool = global_pool();
+    match guard::enroller(&headers).await? {
+        guard::Enroller::Session { user, token } => {
+            // See enroll_totp_begin: Task 6 adds the step-up.
+            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
+                return Err(guard::forbidden(STEP_UP_REQUIRED));
+            }
+            let recovery_codes = totp::confirm(pool, &user.id, &code)
+                .await
+                .map_err(|e| match e.to_string().as_str() {
+                    "invalid code" | "no totp enrollment pending" => ServerFnError::new(e.to_string()),
+                    _ => guard::internal(e),
+                })?;
+            auth::revoke_other_sessions(pool, &user.id, &token)
+                .await
+                .map_err(guard::internal)?;
+            Ok(EnrollResult { recovery_codes, signed_in: false })
+        }
+        guard::Enroller::Challenge(pending) => {
+            if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
+                return Err(guard::unauthorized(LOGIN_EXPIRED));
+            }
+            let recovery_codes = match totp::confirm(pool, &pending.user_id, &code).await {
+                Ok(codes) => codes,
+                Err(e) if e.to_string() == "invalid code" => {
+                    challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
+                    return Err(guard::unauthorized(INVALID_CODE));
+                }
+                Err(e) if e.to_string() == "no totp enrollment pending" => {
+                    return Err(ServerFnError::new("no totp enrollment pending"));
+                }
+                Err(e) => return Err(guard::internal(e)),
+            };
+            challenges::take(pool, &pending.id, ChallengeKind::Enroll)
+                .await
+                .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+            // First factor: sign out every older session, then start this one,
+            // only if the user and the factor still exist.
+            let resp = auth::create_session_with_factor(pool, &pending.user_id, true)
+                .await
+                .map_err(|e| match e.to_string().as_str() {
+                    "user not found" => guard::unauthorized(LOGIN_EXPIRED),
+                    _ => guard::internal(e),
+                })?;
+            let client_ip = auth::client_ip(&headers);
+            auth::clear_failures(&auth::failure_key(&pending.email_key, client_ip.as_deref()));
+            guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
+            Ok(EnrollResult { recovery_codes, signed_in: true })
+        }
+    }
+}
+
+/// The signed-in user's second factors and whether their role requires one.
+#[server]
+pub async fn get_security_status() -> Result<SecurityStatus, ServerFnError> {
+    use crate::models::PasskeyInfo;
+    use crate::server::{db::global_pool, mfa_policy, totp};
+
+    let (user, _) = guard::current_user().await?;
+    let pool = global_pool();
+    let totp = totp::is_enabled(pool, &user.id).await.map_err(guard::internal)?;
+    let passkeys = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at",
+    )
+    .bind(&user.id)
+    .fetch_all(pool)
+    .await
+    .map_err(guard::internal)?
+    .into_iter()
+    .map(|(id, name, created_at, last_used_at)| PasskeyInfo { id, name, created_at, last_used_at })
+    .collect();
+    let recovery_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recovery_codes WHERE user_id = ? AND used_at IS NULL",
+    )
+    .bind(&user.id)
+    .fetch_one(pool)
+    .await
+    .map_err(guard::internal)?;
+    let required = mfa_policy::required_for(pool, user.role)
+        .await
+        .map_err(guard::internal)?;
+    Ok(SecurityStatus {
+        totp,
+        passkeys,
+        recovery_left: u32::try_from(recovery_left).unwrap_or(0),
+        required,
     })
 }
 
