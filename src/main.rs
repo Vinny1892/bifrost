@@ -50,6 +50,17 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            // `bifrost reset-2fa <email>`: way back in for a user who lost their factors.
+            Some("reset-2fa") => {
+                let Some(email) = args.get(2) else {
+                    eprintln!("usage: bifrost reset-2fa <email>");
+                    std::process::exit(2);
+                };
+                if let Err(e) = runtime.block_on(run_reset_2fa(email)) {
+                    eprintln!("reset-2fa failed: {e}");
+                    std::process::exit(1);
+                }
+            }
             _ => runtime.block_on(run_server()),
         }
     }
@@ -74,6 +85,23 @@ async fn run_backup(dest: &str) -> anyhow::Result<()> {
     let pool = server::db::init_db(&cfg.database.url, key).await?;
     server::db::backup_to(&pool, std::path::Path::new(dest), key).await?;
     println!("encrypted backup written to {dest} (same BIFROST_DB_KEY)");
+    Ok(())
+}
+
+// ── 2FA reset ─────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "server")]
+async fn run_reset_2fa(email: &str) -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    let cfg = server::config::BifrostConfig::load();
+    let key = cfg
+        .database
+        .key
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("BIFROST_DB_KEY is not set"))?;
+    let pool = server::db::init_db(&cfg.database.url, key).await?;
+    server::mfa_policy::reset_by_email(&pool, email).await?;
+    println!("2FA reset for {email}; sessions revoked");
     Ok(())
 }
 
