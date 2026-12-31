@@ -15,6 +15,7 @@ use axum::{
     Router,
 };
 use dioxus::server::{DioxusRouterExt, FullstackState, ServerFunction};
+use serde_json::Value;
 use sqlx::SqlitePool;
 use totp_rs::{Algorithm, Secret, TOTP};
 use tower::ServiceExt;
@@ -24,7 +25,6 @@ use bifrost::models::{
     EnrollResult, LoginResponse, LoginStep, PasskeyChallenge, Role, SecurityStatus,
     TotpEnrollmentView, UserInfo,
 };
-use serde_json::Value;
 use bifrost::server::{auth, challenges::MFA_COOKIE, db, totp};
 
 const PASSWORD: &str = "correct-horse-battery";

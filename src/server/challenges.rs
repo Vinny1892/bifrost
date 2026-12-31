@@ -201,6 +201,25 @@ pub async fn purge_expired(pool: &SqlitePool) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
+/// Removes expired challenges of one kind; returns how many.
+pub async fn purge_expired_kind(pool: &SqlitePool, kind: ChallengeKind) -> Result<u64> {
+    let result = sqlx::query("DELETE FROM auth_challenges WHERE kind = ? AND expires_at <= ?")
+        .bind(kind.as_str())
+        .bind(now())
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// Number of unexpired challenges of one kind.
+pub async fn count_live(pool: &SqlitePool, kind: ChallengeKind) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges WHERE kind = ? AND expires_at > ?")
+        .bind(kind.as_str())
+        .bind(now())
+        .fetch_one(pool)
+        .await?)
+}
+
 /// `Set-Cookie` value for a pending challenge. `secure` adds the `Secure`
 /// attribute (HTTPS deployments).
 pub fn mfa_cookie(id: &str, secure: bool) -> String {

@@ -24,6 +24,13 @@ pub const VERIFICATION_FAILED: &str = "passkey verification failed";
 pub const UNAVAILABLE: &str = "passkeys unavailable on this host";
 /// Error of [`factor_start`] for a user without passkeys.
 pub const NO_PASSKEYS: &str = "no passkeys";
+/// Error of [`login_start`] when [`MAX_PENDING_LOGINS`] are pending.
+pub const TOO_MANY_LOGINS: &str = "too many pending passkey logins";
+/// Error of [`clean_name`].
+pub const NAME_TOO_LONG: &str = "passkey name is too long (max 60 characters)";
+/// Ceiling on live `PasskeyLogin` challenges: a start needs no account, so
+/// this bounds the rows anonymous clients can make, whatever their IPs.
+pub const MAX_PENDING_LOGINS: i64 = 1000;
 
 const RP_NAME: &str = "Bifrost";
 const DEFAULT_NAME: &str = "Passkey";
@@ -146,7 +153,7 @@ pub async fn store(
     passkey: &Passkey,
 ) -> Result<PasskeyInfo> {
     let info = PasskeyInfo {
-        id: b64(passkey.cred_id().as_ref()),
+        id: b64(passkey.cred_id().as_ref())?,
         name: name.to_owned(),
         created_at: now(),
         last_used_at: None,
@@ -164,7 +171,11 @@ pub async fn store(
     match inserted {
         Ok(_) => Ok(info),
         // Duplicate credential id, or the user is gone.
-        Err(sqlx::Error::Database(_)) => Err(failed()),
+        Err(sqlx::Error::Database(db))
+            if db.is_unique_violation() || db.is_foreign_key_violation() =>
+        {
+            Err(failed())
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -176,9 +187,7 @@ pub fn clean_name(name: &str) -> Result<String> {
         return Ok(DEFAULT_NAME.to_owned());
     }
     if name.chars().count() > MAX_NAME_CHARS {
-        return Err(anyhow!(
-            "passkey name is too long (max {MAX_NAME_CHARS} characters)"
-        ));
+        return Err(anyhow!(NAME_TOO_LONG));
     }
     Ok(name.to_owned())
 }
@@ -227,6 +236,10 @@ async fn registration_options(
 /// "conditional"`) kept in a `PasskeyLogin` challenge. Returns its id and
 /// the options JSON.
 pub async fn login_start(pool: &SqlitePool, wa: &Webauthn) -> Result<(String, String)> {
+    challenges::purge_expired_kind(pool, ChallengeKind::PasskeyLogin).await?;
+    if challenges::count_live(pool, ChallengeKind::PasskeyLogin).await? >= MAX_PENDING_LOGINS {
+        return Err(anyhow!(TOO_MANY_LOGINS));
+    }
     let (rcr, state) = wa
         .start_discoverable_authentication()
         .map_err(|e| anyhow!("passkey login: {e}"))?;
@@ -253,7 +266,7 @@ pub async fn login_finish(
     let (handle, cred_id) = wa
         .identify_discoverable_authentication(&credential)
         .map_err(|_| failed())?;
-    let id = b64(cred_id);
+    let id = b64(cred_id)?;
     let (user_id, json): (String, String) =
         sqlx::query_as("SELECT user_id, passkey_json FROM passkeys WHERE id = ?")
             .bind(&id)
@@ -328,7 +341,7 @@ pub async fn factor_finish(
     let result = wa
         .finish_passkey_authentication(&credential, &state)
         .map_err(|_| failed())?;
-    let id = b64(result.cred_id().as_ref());
+    let id = b64(result.cred_id().as_ref())?;
     let json: String =
         sqlx::query_scalar("SELECT passkey_json FROM passkeys WHERE id = ? AND user_id = ?")
             .bind(&id)
@@ -380,11 +393,11 @@ pub async fn remove(pool: &SqlitePool, user_id: &str, id: &str) -> Result<()> {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Base64url without padding, as browsers send credential ids.
-fn b64(bytes: &[u8]) -> String {
-    serde_json::to_value(Base64UrlSafeData::from(bytes))
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
+fn b64(bytes: &[u8]) -> Result<String> {
+    match serde_json::to_value(Base64UrlSafeData::from(bytes))? {
+        Value::String(encoded) => Ok(encoded),
+        other => Err(anyhow!("credential id did not encode as a string: {other}")),
+    }
 }
 
 async fn load(pool: &SqlitePool, user_id: &str) -> Result<Vec<Passkey>> {
@@ -714,6 +727,49 @@ mod tests {
                 .is_err()
         );
         assert_failed(login_finish(&db, &wa, "no-such-challenge", "{}").await);
+    }
+
+    #[tokio::test]
+    async fn login_start_purges_expired_and_caps_pending_logins() {
+        let db = test_pool().await;
+        let wa = webauthn(BASE).unwrap();
+        let insert = |id: String, expires_at: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO auth_challenges (id, kind, state_json, expires_at) \
+                     VALUES (?, 'passkey_login', '{}', ?)",
+                )
+                .bind(id)
+                .bind(expires_at)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        let past = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        insert("old".into(), past).await;
+        for n in 0..MAX_PENDING_LOGINS - 1 {
+            insert(format!("live{n}"), future.clone()).await;
+        }
+        // One slot left; the expired row is purged on the way.
+        login_start(&db, &wa).await.unwrap();
+        let old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges WHERE id = 'old'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(old, 0);
+        // Full: refused, and nothing is inserted.
+        assert_eq!(
+            login_start(&db, &wa).await.unwrap_err().to_string(),
+            TOO_MANY_LOGINS
+        );
+        let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(live, MAX_PENDING_LOGINS);
     }
 
     #[tokio::test]

@@ -139,6 +139,7 @@ mod guard {
         match e.to_string().as_str() {
             passkeys::VERIFICATION_FAILED => unauthorized(passkeys::VERIFICATION_FAILED),
             passkeys::NO_PASSKEYS => bad_request(passkeys::NO_PASSKEYS),
+            passkeys::NAME_TOO_LONG => bad_request(passkeys::NAME_TOO_LONG),
             _ => internal(e),
         }
     }
@@ -434,7 +435,10 @@ pub async fn passkey_login_start() -> Result<PasskeyChallenge, ServerFnError> {
     let wa = guard::webauthn()?;
     let (challenge_id, options) = passkeys::login_start(global_pool(), &wa)
         .await
-        .map_err(guard::internal)?;
+        .map_err(|e| match e.to_string().as_str() {
+            passkeys::TOO_MANY_LOGINS => guard::too_many("too many login attempts, try again in a minute"),
+            _ => guard::internal(e),
+        })?;
     Ok(PasskeyChallenge { challenge_id, options })
 }
 
@@ -600,7 +604,6 @@ pub async fn passkey_register_finish(
     let pool = global_pool();
     let enroller = guard::enroller(&headers).await?;
     let wa = guard::webauthn()?;
-    let name = passkeys::clean_name(&name).map_err(|e| guard::bad_request(&e.to_string()))?;
     match enroller {
         guard::Enroller::Session { user, token } => {
             // See passkey_register_start: Task 6 adds the step-up.
@@ -622,6 +625,7 @@ pub async fn passkey_register_finish(
             if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
                 return Err(guard::unauthorized(LOGIN_EXPIRED));
             }
+            let name = passkeys::clean_name(&name).map_err(guard::passkey_error)?;
             let challenge = challenges::get(pool, &pending.id, ChallengeKind::Enroll)
                 .await
                 .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;

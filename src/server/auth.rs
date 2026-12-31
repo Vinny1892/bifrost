@@ -239,12 +239,16 @@ pub const MAX_PASSKEY_STARTS_PER_IP: usize = 30;
 static PASSKEY_START_LIMITER: std::sync::LazyLock<RateLimiter> =
     std::sync::LazyLock::new(|| RateLimiter::new(MAX_PASSKEY_STARTS_PER_IP, IP_WINDOW));
 
-/// Per-IP throttle of `passkey_login_start`, like [`login_allowed`].
+/// Per-IP throttle of `passkey_login_start`. Unlike [`login_allowed`],
+/// requests without a proxy-reported IP share one `"unknown"` bucket: a start
+/// stores a challenge row, and there is no per-e-mail lockout behind it.
 pub fn passkey_start_allowed(headers: &axum::http::HeaderMap) -> bool {
-    match client_ip(headers) {
-        Some(ip) => PASSKEY_START_LIMITER.allow(&ip),
-        None => true,
-    }
+    allow_passkey_start(&PASSKEY_START_LIMITER, headers)
+}
+
+fn allow_passkey_start(limiter: &RateLimiter, headers: &axum::http::HeaderMap) -> bool {
+    let key = client_ip(headers).unwrap_or_else(|| "unknown".to_owned());
+    limiter.allow(&key)
 }
 
 /// Rate-limit/lockout bucket key for one client address. A subscriber
@@ -918,5 +922,17 @@ mod tests {
         assert!(!passkey_start_allowed(&h));
         // Separate bucket: the password login from that IP is untouched.
         assert!(login_allowed(&h));
+    }
+
+    #[test]
+    fn passkey_starts_without_ip_share_one_bucket() {
+        use axum::http::HeaderMap;
+        let limiter = RateLimiter::new(MAX_PASSKEY_STARTS_PER_IP, IP_WINDOW);
+        let none = HeaderMap::new();
+        for _ in 0..MAX_PASSKEY_STARTS_PER_IP {
+            assert!(allow_passkey_start(&limiter, &none));
+        }
+        // IP-less requests do not bypass the limit.
+        assert!(!allow_passkey_start(&limiter, &none));
     }
 }
