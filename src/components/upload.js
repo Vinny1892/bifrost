@@ -3,6 +3,8 @@
 window.bifrostUploadSpeed = {
   MEASURE_AFTER_MS: 5000,
   SLOW_CHUNK_SECONDS: 8 * 60,
+  WINDOW_MS: 30000, // send time the speed is averaged over
+  STALL_MS: 30000, // without a byte going out: stalled
   isSlow(bytesPerSecond, chunkSize) {
     return chunkSize / bytesPerSecond > this.SLOW_CHUNK_SECONDS;
   },
@@ -11,9 +13,12 @@ window.bifrostUploadSpeed = {
     if (min < 60) return `${min} min`;
     return min % 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min / 60} h`;
   },
-  warning(bytesPerSecond, fileSize) {
+  warning(name, bytesPerSecond, remainingBytes) {
     const mbit = ((bytesPerSecond * 8) / 1e6).toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 2 });
-    return `Sua internet está enviando a ${mbit} Mbit/s. Este arquivo deve levar cerca de ${this.duration(fileSize / bytesPerSecond)} e tem grande chance de falhar.`;
+    return `${name}: Sua internet está enviando a ${mbit} Mbit/s. Este arquivo deve levar cerca de ${this.duration(remainingBytes / bytesPerSecond)} e tem grande chance de falhar.`;
+  },
+  stalled(name) {
+    return `${name}: O envio parou: sua conexão não está mandando dados.`;
   },
 };
 
@@ -76,17 +81,27 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
     // the server's answer after a body is out do not count.
     let sentBytes = 0, sentMs = 0; // finished attempts
     let attempt = null; // { since, loaded, size, ms (set once the body is out) }
+    // [send ms, bytes sent], oldest first; the first is where the window starts.
+    const samples = [[0, 0]];
+    let position = 0; // file offset reached, for the time left
+    let progressAt = Date.now(); // last time a byte went out
     let warned = false;
     const unwarn = () => { if (warned) { warned = false; send({ slow_end: id }); } };
+    const warn = (text) => { warned = true; send({ slow: { id, text } }); };
     const measure = () => {
       if (cancelled) return;
       const ms = sentMs + (attempt ? attempt.ms ?? Date.now() - attempt.since : 0);
       const bytes = sentBytes + (attempt ? attempt.loaded : 0);
-      if (ms < speed.MEASURE_AFTER_MS || bytes === 0) return;
-      const rate = bytes / (ms / 1000);
+      samples.push([ms, bytes]);
+      while (samples.length > 1 && samples[1][0] <= ms - speed.WINDOW_MS) samples.shift();
+      // Waiting for the answer to a body already out is not a stall.
+      if (attempt && attempt.ms !== null) progressAt = Date.now();
+      if (Date.now() - progressAt >= speed.STALL_MS) return warn(speed.stalled(file.name));
+      const [fromMs, fromBytes] = samples[0];
+      if (ms < speed.MEASURE_AFTER_MS || bytes === fromBytes) return;
+      const rate = (bytes - fromBytes) / ((ms - fromMs) / 1000);
       if (!speed.isSlow(rate, init.chunk_size)) return unwarn();
-      warned = true;
-      send({ slow: { id, text: speed.warning(rate, file.size) } });
+      warn(speed.warning(file.name, rate, file.size - position));
     };
     // A timer, not the progress events: a stalled connection fires none.
     const timer = setInterval(measure, 1000);
@@ -94,13 +109,17 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
     const sendChunk = async (i) => {
       const offset = i * init.chunk_size;
       const blob = file.slice(offset, Math.min(offset + init.chunk_size, file.size));
+      position = offset;
+      progressAt = Date.now();
       let r;
       const started = Date.now();
       for (let tries = 1; !cancelled; tries++) {
         const a = (attempt = { since: Date.now(), loaded: 0, size: blob.size, ms: null });
         r = await request("PUT", `${base}/${i}`, blob, "application/octet-stream",
           (n) => {
+            if (n > a.loaded) progressAt = Date.now();
             a.loaded = n;
+            position = offset + n;
             if (n >= a.size && a.ms === null) a.ms = Date.now() - a.since;
             percent(offset + n, file.size);
           },
@@ -142,7 +161,7 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
     }
     if (cancelled) {
       send({ cancelled: file.name });
-      await request("DELETE", base);
+      request("DELETE", base); // not awaited: a dead connection must not hold the next file
       return;
     }
     if (failed) {

@@ -5,6 +5,8 @@
 //! `POST /api/upload` up to 32 MiB, in chunks through `/api/upload/chunked`
 //! above that. The session cookie goes along automatically.
 
+use std::collections::BTreeMap;
+
 use dioxus::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use dioxus::document::eval;
@@ -51,9 +53,9 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
     let mut progress = use_signal(|| 0u32);
     #[allow(unused_mut)]
     let mut error_msg = use_signal(|| Option::<String>::None);
-    // Slow-connection warning of a chunked upload: (upload id, text).
+    // Slow-connection warnings, by chunked upload id (batches can overlap).
     #[allow(unused_mut)]
-    let mut slow = use_signal(|| Option::<(u32, String)>::None);
+    let mut slow = use_signal(BTreeMap::<u32, String>::new);
     #[allow(unused_mut)]
     let mut cancelled_msg = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
@@ -111,13 +113,10 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
                                 let id = w.get("id").and_then(|v| v.as_u64());
                                 let text = w.get("text").and_then(|v| v.as_str());
                                 if let (Some(id), Some(text)) = (id, text) {
-                                    slow.set(Some((id as u32, text.to_string())));
+                                    slow.write().insert(id as u32, text.to_string());
                                 }
                             } else if let Some(id) = map.get("slow_end").and_then(|v| v.as_u64()) {
-                                let shown = slow.peek().as_ref().map(|(shown, _)| u64::from(*shown));
-                                if shown == Some(id) {
-                                    slow.set(None);
-                                }
+                                slow.write().remove(&(id as u32));
                             } else if let Some(name) = map.get("cancelled").and_then(|v| v.as_str()) {
                                 cancelled_msg.set(Some(format!("Envio de {name} cancelado.")));
                             } else if map.contains_key("auth") {
@@ -144,8 +143,9 @@ pub fn FileUploader(props: FileUploaderProps) -> Element {
             }
 
             // Outside the label: a click inside it would open the file dialog.
-            if let Some((id, text)) = slow() {
+            for (id, text) in slow() {
                 div {
+                    key: "{id}",
                     class: "mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-300 [[data-theme=light]_&]:text-amber-800",
                     role: "alert",
                     span { class: "flex-1", "{text}" }

@@ -14,6 +14,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 function browser() {
   const clock = { now: 0, timers: new Set() };
   const xhrs = [];
+  const env = {};
   class XHR {
     upload = {};
     open(method, url) { Object.assign(this, { method, url }); }
@@ -24,7 +25,7 @@ function browser() {
         const body = this.url.endsWith('/complete') ? { file_id: 'f' } : { upload_id: 'u', chunk_size: CHUNK };
         setImmediate(() => this.answer(200, body));
       }
-      if (this.method === 'DELETE') setImmediate(() => this.answer(204, {}));
+      if (this.method === 'DELETE' && !env.hangDelete) setImmediate(() => this.answer(204, {}));
     }
     answer(status, body = {}) { this.status = status; this.responseText = JSON.stringify(body); this.onload(); }
     abort() { this.aborted = true; this.onabort(); }
@@ -37,7 +38,7 @@ function browser() {
     clearInterval: (fn) => clock.timers.delete(fn),
   });
   const advance = (ms) => { clock.now += ms; for (const fn of clock.timers) fn(); };
-  return { window, xhrs, clock, advance };
+  return Object.assign(env, { window, xhrs, clock, advance });
 }
 
 const file = (size) => ({ name: 'v.mp4', size, type: 'video/mp4', slice: (a, b) => ({ size: b - a }) });
@@ -54,8 +55,8 @@ test('time and speed formats', () => {
   assert.equal(s.duration(70 * 60), '1 h 10 min');
   assert.equal(s.duration(120 * 60), '2 h');
   assert.equal(
-    s.warning(40_000, 40 * MiB),
-    'Sua internet está enviando a 0,32 Mbit/s. Este arquivo deve levar cerca de 17 min e tem grande chance de falhar.',
+    s.warning('v.mp4', 40_000, 40 * MiB),
+    'v.mp4: Sua internet está enviando a 0,32 Mbit/s. Este arquivo deve levar cerca de 17 min e tem grande chance de falhar.',
   );
 });
 
@@ -83,6 +84,68 @@ test('warns after 5 s of a slow upload, and Cancelar aborts and deletes', async 
   assert.deepEqual(sent.filter((m) => m.slow_end || m.cancelled).map((m) => ({ ...m })), [{ slow_end: slow.id }, { cancelled: 'v.mp4' }]);
   assert.equal(sent.at(-1), 'done');
   assert.equal(b.clock.timers.size, 0);
+});
+
+// One progress event and timer tick per second, at `rate` bytes/s.
+function sendFor(b, seconds, rate, loaded = 0) {
+  for (let i = 0; i < seconds; i++) {
+    loaded += rate;
+    b.xhrs.at(-1).progress(loaded);
+    b.advance(1000);
+  }
+  return loaded;
+}
+
+test('a drop mid-upload warns within the window, with the time left', async () => {
+  const b = browser();
+  const sent = [];
+  b.window.bifrostUpload([file(1024 * MiB)], (m) => sent.push(m));
+  await tick();
+  // 10 full chunks' worth of fast sending, then 30 KB/s.
+  for (let i = 0; i < 10; i++) {
+    sendFor(b, 4, 8 * MiB);
+    b.xhrs.at(-1).answer(200);
+    await tick();
+  }
+  assert.equal(sent.some((m) => m.slow), false);
+  sendFor(b, 31, 30_000);
+  // 704 MiB minus what went out of this chunk, at 30 KB/s: about 6 h 50 min.
+  assert.match(sent.findLast((m) => m.slow).slow.text, /0,24 Mbit\/s.*6 h \d+ min/);
+  sendFor(b, 31, MiB, 31 * 30_000);
+  assert.ok(sent.some((m) => m.slow_end));
+});
+
+test('a stall says so after 30 s, without a time estimate', async () => {
+  const b = browser();
+  const sent = [];
+  b.window.bifrostUpload([file(40 * MiB)], (m) => sent.push(m));
+  await tick();
+  for (let i = 0; i < 29; i++) b.advance(1000);
+  assert.equal(sent.some((m) => m.slow), false);
+  b.advance(1000);
+  assert.equal(sent.at(-1).slow.text, 'v.mp4: O envio parou: sua conexão não está mandando dados.');
+  b.xhrs.at(-1).progress(10 * MiB);
+  b.advance(1000);
+  assert.ok(sent.at(-1).slow_end);
+});
+
+test('each batch is cancelled by its own id, without waiting for the DELETE', async () => {
+  const b = browser();
+  const sent = [];
+  b.window.bifrostUpload([{ ...file(40 * MiB), name: 'a' }], (m) => sent.push(m));
+  const second = b.window.bifrostUpload([{ ...file(40 * MiB), name: 'b' }], (m) => sent.push(m));
+  await tick();
+  const [putA, putB] = b.xhrs.filter((x) => x.method === 'PUT');
+  putA.progress(1000);
+  putB.progress(1000);
+  b.advance(6000);
+  const warnings = sent.filter((m) => m.slow).map((m) => m.slow);
+  assert.match(warnings[1].text, /^b: /);
+  b.hangDelete = true;
+  b.window.bifrostCancelUpload(warnings[1].id);
+  await second;
+  assert.equal(putB.aborted, true);
+  assert.equal(putA.aborted, undefined);
 });
 
 test('no warning at a normal speed', async () => {
