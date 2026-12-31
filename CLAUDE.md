@@ -24,6 +24,12 @@ cargo test --features server --test sessions
 
 # Lint
 cargo clippy --features server
+
+# Browser-side passkey helper tests (not run in CI)
+node --test tests/js/*.test.mjs
+
+# Way back in for a user who lost their second factor (same DB env as the server)
+bifrost reset-2fa <email>
 ```
 
 Install the `dx` CLI: `curl -sSL http://dioxus.dev/install.sh | sh`
@@ -41,13 +47,18 @@ src/
   api.rs           — Dioxus server functions (compiled on client + server)
   app.rs           — Route enum, root App component, Navbar layout
   models/          — shared types: FileRecord, UploadResponse, SignalMessage, …
-  components/      — reusable UI: FileUploader, ProgressBar
-  pages/           — route components: Home, Download, Receive
+  components/      — reusable UI: FileUploader, ProgressBar, 2FA pieces (two_factor, step_up, passkey eval bridge)
+  pages/           — route components: Home, Download, Receive, Login (+ login_steps), Settings (+ security)
   server/          — server-only modules (cfg(not(target_arch = "wasm32")))
     config.rs      — BifrostConfig: loads bifrost.toml + env-var overrides
     db.rs          — SQLite pool init + global pool accessor
     storage/       — StorageBackend trait, LocalStorage, S3Storage, StorageRouter
     auth.rs        — Argon2, login lockout, session cookie, users, password change
+    challenges.rs  — short-lived 2FA/passkey challenges (bifrost_mfa cookie, step-up), single use
+    totp.rs        — TOTP (RFC 6238), recovery codes, per-user lock, "has a factor?"
+    passkeys.rs    — WebAuthn (rp = base_url host): register, discoverable login, second factor
+    mfa_policy.rs  — who must use 2FA, factor removal rules, admin / CLI reset
+    well_known.rs  — /.well-known/change-password and passkey-endpoints
     upload.rs      — POST /api/upload (streaming, auth, size/quota limits)
     download.rs    — GET /f/:file_id, GET /share/:token (streaming), GET /healthz
     ice.rs         — GET /api/ice-config (STUN + Cloudflare TURN / coturn)
@@ -58,17 +69,18 @@ src/
 migrations/        — sqlx SQL migrations (applied automatically at startup)
 assets/
   webrtc.js        — browser WebRTC + DataChannel file-transfer logic
+  passkey.js       — navigator.credentials create/get, conditional UI (tests in tests/js/)
   main.css         — base styles
 ```
 
 ### Route tree
 
 ```
-/login               → Login     (only public page; honours ?next=<path>)
+/login               → Login     (only public page; honours ?next=<path>; password → 2FA steps, or passkey)
 /                    → Home      (signed in: mode selector + FileUploader)
 /d/:file_id          → Download  (signed in: file info + download button)
 /receive/:session_id → Receive   (signed in: P2P receiver, boots webrtc.js)
-/settings            → Settings  (signed in: password; admins: users, quotas, config)
+/settings            → Settings  (signed in: password, TOTP/passkeys/recovery codes; admins: users, quotas, config, 2FA requirement and reset)
 ```
 
 **Rule: links never work for whoever merely has them.** Every flow (file link,
@@ -88,6 +100,8 @@ an account from an admin.
 | `GET`  | `/api/ice-config?session=` | Signed in; ICE servers for a live P2P session (404 otherwise) |
 | `GET`  | `/ws/signal/:session_id` | Signed in; live sessions only, JSON signaling messages ≤ 64 KiB |
 | `GET`  | `/healthz` | 200 when the DB answers |
+| `GET`  | `/.well-known/change-password` | Public; 302 → `/settings` |
+| `GET`  | `/.well-known/passkey-endpoints` | Public; `{ "enroll", "manage" }` → `<base_url>/settings` |
 
 ### Dioxus server functions (`src/api.rs`)
 
@@ -95,7 +109,19 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 
 | Function | Description |
 |----------|-------------|
-| `login_user` / `logout_user` / `get_session_user` | Session via HttpOnly `bifrost_session` cookie |
+| `login_user(email, password)` → `LoginStep` | `Session` (cookie set), or `SecondFactor` / `Enroll` (only the `bifrost_mfa` cookie) |
+| `logout_user` / `get_session_user` | Session via HttpOnly `bifrost_session` cookie |
+| `verify_second_factor(code)` | Pending login; TOTP or recovery code → session |
+| `enroll_totp_begin` / `enroll_totp_confirm(code)` | Settings (step-up if a factor exists) or forced enrolment at login |
+| `passkey_origin` | Public; origin passkeys work on (`""` without a domain) |
+| `passkey_login_start` / `passkey_login_finish(challenge_id, credential)` | Public; passwordless login (button or autofill) |
+| `passkey_factor_start` / `passkey_factor_finish(credential)` | Pending login; passkey as the second factor |
+| `passkey_register_start` / `passkey_register_finish(challenge_id, name, credential)` | Settings (step-up if a factor exists) or forced enrolment |
+| `get_security_status` | Signed in; TOTP on, passkeys, recovery codes left, required |
+| `step_up_totp(code)` / `step_up_passkey_start` / `step_up_passkey_finish(credential)` | Signed in; proves a factor for the next sensitive action |
+| `disable_totp` / `remove_passkey(id)` / `regenerate_recovery_codes` | Signed in + step-up; the last factor can't be removed while required |
+| `set_mfa_required(guests, on)` | Admin with 2FA + step-up |
+| `reset_user_2fa(user_id)` | Admin with 2FA + step-up; not on oneself |
 | `change_password(current, new)` | Signed in; revokes the user's other sessions |
 | `list_users` / `create_user` / `delete_user` / `reset_user_password` / `set_user_quota` | Admin |
 | `get_app_config` / `set_app_config` | Admin; only quota/ratio are editable (persist across restarts unless set by env); integration keys excluded |
@@ -111,6 +137,25 @@ Server functions read it via `FullstackContext::extract::<HeaderMap, _>()`
 (`api::guard`); Axum handlers via `server::auth::user_from_headers`.
 `localStorage` only holds UI hints (`bifrost-auth`, `bifrost-role`) — never the
 token. `AuthGuard` is UX only; every protected endpoint checks the cookie.
+
+**2FA login flow.** `login_user` checks the password. With no factor and none
+required it starts a session. Otherwise it only sets `bifrost_mfa` (HttpOnly,
+`SameSite=Strict`, 5 min, 5 wrong answers) for a challenge row: with a factor →
+`verify_second_factor` or `passkey_factor_*`; without one where the role must
+have it → `enroll_totp_*` or `passkey_register_*`, which starts the session. A
+passkey login (`passkey_login_*`) is complete on its own, no password. A
+challenge id is never accepted as a session.
+
+**Step-up rule.** Changing factors (adding when one exists, removing, new
+recovery codes), toggling the requirement, resetting another user's 2FA,
+creating an admin and resetting a user's password need a TOTP code or passkey
+confirmed in the last 5 minutes by this session, used up by one action. Admins
+without a factor can still create admins and reset passwords, but not touch the
+2FA switches or reset others' 2FA. A recovery code is not a step-up.
+
+The requirement flags `require_2fa` (admins + users) and `require_2fa_guests`
+live in `server_config`, off by default, and are not in `set_app_config`'s
+editable keys.
 
 ### State management
 

@@ -11,6 +11,8 @@
 //! * `GET  /api/ice-config?session=`  — STUN/TURN servers for a P2P session
 //! * `GET  /ws/signal/:session_id`    — WebRTC signaling WebSocket
 //! * `GET  /healthz`                  — liveness/readiness probe
+//! * `GET  /.well-known/change-password`, `/.well-known/passkey-endpoints`
+//!   (public, for password managers)
 //!
 //! Dioxus server functions (`get_file_info`, `generate_share_link`,
 //! `create_p2p_session`) are available via the fullstack runtime on the
@@ -282,6 +284,7 @@ async fn run_server() {
     let router = Router::new()
         .serve_dioxus_application(ServeConfig::new(), App)
         .merge(api_router)
+        .merge(server::well_known::router(&cfg.server.base_url))
         .layer(axum::middleware::from_fn_with_state(csrf, server::csrf::csrf_guard));
 
     // `fullstack_address_or_localhost` reads IP/PORT set by `dx serve`.

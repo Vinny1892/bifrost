@@ -1,4 +1,4 @@
-// Run with: node --test tests/js/
+// Run with: node --test tests/js/*.test.mjs
 // Checks assets/passkey.js (base64url <-> ArrayBuffer, mediation, abort) with a
 // stubbed browser.
 import { test } from 'node:test';

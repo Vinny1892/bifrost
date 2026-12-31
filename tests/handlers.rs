@@ -24,10 +24,12 @@ use bifrost::server::{
     auth,
     challenges,
     config::StorageAppConfig,
+    csrf,
     db::test_pool,
     download::{download_handler, health_handler, share_link_handler},
     storage::{BackendKind, LocalStorage, StorageRouter},
     upload::{insert_test_file, upload_handler, AppState},
+    well_known,
 };
 
 /// Upload cap used by the test app.
@@ -537,4 +539,43 @@ async fn healthz_returns_ok() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+// ── /.well-known (password managers) ─────────────────────────────────────────
+
+/// The well-known routes behind the CSRF guard, as `main` mounts them.
+fn well_known_app(base_url: &str) -> Router {
+    well_known::router(base_url).layer(axum::middleware::from_fn_with_state(
+        csrf::CsrfConfig::from_base_url(base_url),
+        csrf::csrf_guard,
+    ))
+}
+
+#[tokio::test]
+async fn well_known_change_password_redirects() {
+    let resp = well_known_app("http://localhost:8080")
+        .oneshot(get_request("/.well-known/change-password", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()["location"], "/settings");
+}
+
+#[tokio::test]
+async fn passkey_endpoints_json_has_no_double_slash() {
+    let resp = well_known_app("http://localhost:8080/")
+        .oneshot(get_request("/.well-known/passkey-endpoints", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "enroll": "http://localhost:8080/settings",
+            "manage": "http://localhost:8080/settings",
+        })
+    );
 }

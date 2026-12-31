@@ -136,7 +136,60 @@ Put a TLS-terminating proxy in front and set `COOKIE_SECURE=true`.
 
 ---
 
-## 4. Maintenance
+## 4. Two-factor authentication (2FA)
+
+Every user can turn on, under **Settings → Segurança**, an authenticator app
+(TOTP; 1Password works) and/or passkeys, and gets 10 single-use recovery codes.
+
+### Requiring it
+
+An admin who already has a second factor on their own account can switch the
+requirement on under **Settings**, separately for:
+- admins and users (`require_2fa`);
+- guests (`require_2fa_guests`).
+
+Both are off by default. Switching one on signs out the affected accounts that
+have no factor; they enrol at their next sign-in, before getting a session.
+
+An admin can also use **Zerar 2FA** on another user's row, which removes that
+user's factors and recovery codes and signs them out.
+
+### Locked out
+
+If you lose every factor and your recovery codes, run this where the server's
+database is, with the same `BIFROST_DB_KEY` / `DATABASE_URL`:
+
+```sh
+docker compose exec bifrost /app/bifrost reset-2fa <email>   # outside Docker: bifrost reset-2fa <email>
+```
+
+It removes that account's factors, recovery codes and sessions. The password
+is not changed.
+
+### Passkeys and `BASE_URL`
+
+Passkeys are bound to the host of `BASE_URL`. They work only when the browser
+opens Bifrost on that address over HTTPS (`http://localhost` is the browser's
+one exception), and not on an IP address. TOTP works everywhere. Changing the
+domain makes the existing passkeys unusable: users sign in with password plus
+TOTP or a recovery code and register new ones.
+
+Password managers find the settings page through
+`/.well-known/change-password` and `/.well-known/passkey-endpoints`.
+
+### Rate limits and the proxy
+
+Per-IP limits on sign-in and passkey sign-in read `CF-Connecting-IP`, then the
+first `X-Forwarded-For` entry. Behind Cloudflare, `CF-Connecting-IP` is set by
+Cloudflare. Any other proxy must **overwrite** both headers with the real client
+address: one that passes on what the client sent lets the limit be dodged. The
+`standalone` nginx templates currently pass them on, so there only nginx's own
+request-rate limit and the lockout hold. Without either header only the
+per-e-mail password lockout applies (5 failures, 15 minutes).
+
+---
+
+## 5. Maintenance
 
 ### Backups
 

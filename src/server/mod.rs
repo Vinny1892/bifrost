@@ -19,6 +19,7 @@
 //! | [`passkeys`] | WebAuthn passkeys: registration, login, second factor |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 //! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
+//! | [`well_known`] | `/.well-known` URLs for password managers |
 
 pub mod auth;
 pub mod challenges;
@@ -36,3 +37,4 @@ pub mod signaling;
 pub mod storage;
 pub mod totp;
 pub mod upload;
+pub mod well_known;
