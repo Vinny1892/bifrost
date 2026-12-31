@@ -10,8 +10,8 @@
 # ⚠️ Cloudflare limits request bodies to 100 MB on the Free plan (200 MB Pro,
 #    500 MB Business), Tunnel included. The web UI sends files over 32 MiB in
 #    32 MiB chunks (/api/upload/chunked), so MAX_UPLOAD_SIZE may be raised
-#    above 100MB for it; single-request uploads (POST /api/upload, scripts)
-#    still fail at Cloudflare above the plan's limit.
+#    above 100MB for it; a single POST /api/upload above the plan's limit
+#    still fails at Cloudflare.
 
 services:
   bifrost:

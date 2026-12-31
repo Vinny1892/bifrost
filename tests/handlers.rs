@@ -930,6 +930,64 @@ async fn early_chunk_answers_read_the_body_first() {
 }
 
 #[tokio::test]
+async fn single_uploads_count_open_chunked_reservations() {
+    // Review exploit: a big open session plus single POSTs must not pass the quota.
+    let (app, db, _router, _dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_bypass@example.com").await;
+    let uid: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'chunk_bypass@example.com'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    auth::set_user_quota(&db, &uid, Some(3000)).await.unwrap();
+
+    let _reserved = start_chunked(&app, &cookie, "big.bin", 2500).await;
+    let (ct, body) = make_multipart("small.bin", "application/octet-stream", &[0u8; 1000]);
+    let resp = app.clone().oneshot(upload_request(Some(&cookie), &ct, body)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn chunked_complete_rechecks_quota() {
+    let (app, db, _router, dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_recheck@example.com").await;
+    let uid: String = sqlx::query_scalar("SELECT id FROM users WHERE email = 'chunk_recheck@example.com'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    auth::set_user_quota(&db, &uid, Some(3000)).await.unwrap();
+    let data = payload(2000);
+    let id = start_chunked(&app, &cookie, "a.bin", 2000).await;
+    for (i, part) in data.chunks(TEST_CHUNK).enumerate() {
+        let (status, _) = send(&app, chunk_request(Some(&cookie), &id, i as u64, part)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // Meanwhile the quota filled up (here: lowered by an admin).
+    auth::set_user_quota(&db, &uid, Some(1500)).await.unwrap();
+    let (status, _) = send(&app, complete_request(Some(&cookie), &id)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM files").fetch_one(&db).await.unwrap();
+    assert_eq!(files, 0);
+    assert!(stored_files(&dir).is_empty(), "{:?}", stored_files(&dir));
+    let (status, _) = send(&app, complete_request(Some(&cookie), &id)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "session aborted");
+}
+
+#[tokio::test]
+async fn overflow_found_while_reading_still_reads_the_body() {
+    // No Content-Length: the overflow shows up mid-stream; the rest must be
+    // read so the client gets the 413 instead of a dropped connection.
+    let (app, db, _router, _dir) = setup().await;
+    let cookie = login_cookie(&db, "chunk_midover@example.com").await;
+    let id = start_chunked(&app, &cookie, "a.bin", 500).await;
+    let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let body = counted_body(payload(1500), pulled.clone());
+    let (status, _) = send(&app, chunk_request_body(Some(&cookie), &id, 0, None, body)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(pulled.load(std::sync::atomic::Ordering::SeqCst), 1500);
+}
+
+#[tokio::test]
 async fn chunked_abort_removes_the_session_and_temp_file() {
     let (app, db, _router, dir) = setup().await;
     let cookie = login_cookie(&db, "chunk_abort@example.com").await;

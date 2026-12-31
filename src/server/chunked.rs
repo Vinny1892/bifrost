@@ -46,7 +46,7 @@ use crate::{
         auth,
         storage::{BackendKind, ByteStream, StorageBackend, UploadWriter},
         upload::{
-            internal, mime_guard, record_upload, route_upload, sanitize_filename, too_large, AppState,
+            internal, mime_guard, quota_error, record_upload, route_upload, sanitize_filename, too_large, AppState,
             HandlerError, NewFile,
         },
     },
@@ -61,6 +61,10 @@ pub const MAX_SESSIONS_PER_USER: usize = 3;
 
 /// A session without chunks for this long is aborted.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Chunks written at the same time, server-wide. The S3 writer holds a whole
+/// chunk in memory, so this bounds that memory (6 × 32 MiB); extra chunks wait.
+const MAX_CHUNKS_IN_FLIGHT: usize = 6;
 
 // ── Session registry ─────────────────────────────────────────────────────────
 
@@ -111,6 +115,7 @@ pub struct UploadSessions {
 struct Inner {
     chunk_size: usize,
     slots: std::sync::Mutex<HashMap<Uuid, Slot>>,
+    writing: tokio::sync::Semaphore,
 }
 
 impl Default for UploadSessions {
@@ -126,6 +131,7 @@ impl UploadSessions {
             inner: Arc::new(Inner {
                 chunk_size,
                 slots: std::sync::Mutex::new(HashMap::new()),
+                writing: tokio::sync::Semaphore::new(MAX_CHUNKS_IN_FLIGHT),
             }),
         }
     }
@@ -150,6 +156,12 @@ impl UploadSessions {
             .values()
             .filter(|s| s.owner == owner)
             .fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.size))
+    }
+
+    /// Bytes declared by `owner`'s open sessions, which count against the
+    /// quota of any new upload.
+    pub(crate) fn reserved_by(&self, owner: &str) -> u64 {
+        self.open_by(owner).1
     }
 
     /// Registers `session`, unless `owner` already has the maximum open
@@ -428,12 +440,14 @@ async fn store_chunk(
     let Some(body) = body.take() else {
         return Err(internal("chunk body already read"));
     };
+    // Borrowed, not moved, so the rest can still be read after an overflow.
+    let mut data = body.into_data_stream();
     let over = Arc::new(AtomicBool::new(false));
     let broken = Arc::new(AtomicBool::new(false));
-    let stream: ByteStream<'static> = {
+    let stream: ByteStream<'_> = {
         let (over, broken) = (over.clone(), broken.clone());
         let mut seen = 0u64;
-        Box::pin(body.into_data_stream().map(move |part| match part {
+        Box::pin((&mut data).map(move |part| match part {
             Ok(bytes) => {
                 seen += bytes.len() as u64;
                 if seen > limit {
@@ -453,7 +467,10 @@ async fn store_chunk(
     let Some(writer) = session.writer.as_mut() else {
         return Err(not_found());
     };
-    match writer.write_chunk(stream).await {
+    let permit = state.uploads.inner.writing.acquire().await.map_err(internal)?;
+    let written = writer.write_chunk(stream).await;
+    drop(permit);
+    match written {
         Ok(n) => {
             session.received += n;
             session.next_index += 1;
@@ -464,6 +481,16 @@ async fn store_chunk(
         Err(_) if over.load(Ordering::Relaxed) => {
             let err = over_limit(&session);
             discard(state, id, &mut session).await;
+            drop(session);
+            // Read the rest (up to one more chunk) so the client gets this
+            // answer rather than a dropped connection.
+            let mut left = chunk_size;
+            while let Some(Ok(part)) = data.next().await {
+                match left.checked_sub(part.len() as u64) {
+                    Some(rest) => left = rest,
+                    None => break,
+                }
+            }
             Err(err)
         }
         Err(e) if broken.load(Ordering::Relaxed) => {
@@ -504,6 +531,20 @@ pub async fn complete_handler(
             StatusCode::BAD_REQUEST,
             format!("upload incomplete: {} of {} bytes", session.received, session.size),
         ));
+    }
+    if session.writer.is_none() {
+        return Err(not_found());
+    }
+    // Files stored since the start (or a lowered quota) may have used the
+    // room: check again, counting the user's other open sessions.
+    let others = state.uploads.reserved_by(&owner).saturating_sub(session.size);
+    if let Err(e) = state
+        .storage
+        .check_quota(&state.db, &owner, session.size.saturating_add(others))
+        .await
+    {
+        discard(&state, id, &mut session).await;
+        return Err(quota_error(e));
     }
     let writer = session.writer.take().ok_or_else(not_found)?;
     state.uploads.remove(id);

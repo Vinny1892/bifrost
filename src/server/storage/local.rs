@@ -214,10 +214,18 @@ impl UploadWriter for LocalUploadWriter {
 
     async fn finish(self: Box<Self>) -> Result<u64, StorageError> {
         let Self { path, tmp, mut file, len } = *self;
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&tmp, &path).await?;
+        let result: Result<(), std::io::Error> = async {
+            file.flush().await?;
+            file.sync_all().await?;
+            drop(file);
+            tokio::fs::rename(&tmp, &path).await
+        }
+        .await;
+        if let Err(e) = result {
+            // Nobody can finish or abort this upload any more: clean up now.
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
         Ok(len)
     }
 
@@ -383,6 +391,20 @@ mod tests {
         w.write_chunk(chunk(vec![Ok(Bytes::from("second"))])).await.unwrap();
         assert_eq!(w.finish().await.unwrap(), 12);
         assert_eq!(s.get("obj").await.unwrap(), Bytes::from("first-second"));
+    }
+
+    #[tokio::test]
+    async fn upload_writer_failed_finish_removes_temp_file() {
+        let dir = tempdir().unwrap();
+        let s = LocalStorage::new(dir.path()).await.unwrap();
+        let mut w = s.begin_upload("obj").await.unwrap();
+        w.write_chunk(chunk(vec![Ok(Bytes::from("data"))])).await.unwrap();
+        // A directory in the way makes the final rename fail.
+        std::fs::create_dir(dir.path().join("obj")).unwrap();
+        std::fs::write(dir.path().join("obj").join("x"), b"x").unwrap();
+
+        assert!(w.finish().await.is_err());
+        assert!(!dir.path().join("obj.part").exists(), "temp file removed");
     }
 
     #[tokio::test]

@@ -222,8 +222,18 @@ impl UploadWriter for S3UploadWriter {
     }
 
     async fn finish(self: Box<Self>) -> Result<u64, StorageError> {
-        let len = self.len;
-        self.writer
+        let Self { mut writer, len } = *self;
+        // `finish` only aborts the multipart when the final "complete" call
+        // fails; a part that failed in the background would leave an orphan.
+        // Wait for every part here, and abort ourselves if one failed. (The
+        // last, partial part is still sent inside `finish`.)
+        if let Err(e) = writer.wait_for_capacity(0).await {
+            if let Err(abort_err) = writer.abort().await {
+                tracing::warn!("failed to abort multipart upload: {abort_err}");
+            }
+            return Err(StorageError::Other(e.to_string()));
+        }
+        writer
             .finish()
             .await
             .map_err(|e| StorageError::Other(e.to_string()))?;

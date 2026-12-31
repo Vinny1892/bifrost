@@ -161,7 +161,10 @@ pub(crate) async fn persist_upload(
     let file_id = Uuid::new_v4();
     let key = file_id.to_string();
 
-    let (backend_kind, backend) = route_upload(state, user_id, estimated_size).await?;
+    // Open chunked uploads of this user reserve their declared size.
+    let reserved = user_id.map_or(0, |u| state.uploads.reserved_by(u));
+    let (backend_kind, backend) =
+        route_upload(state, user_id, estimated_size.saturating_add(reserved)).await?;
 
     let size = backend
         .put_stream(&key, stream, state.max_upload_bytes)
@@ -179,6 +182,14 @@ pub(crate) async fn persist_upload(
     .await
 }
 
+/// Maps a routing/quota failure: `413` for quota, `500` otherwise.
+pub(crate) fn quota_error(e: StorageError) -> HandlerError {
+    match e {
+        StorageError::Other(msg) if msg.contains("quota") => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+        other => internal(other),
+    }
+}
+
 /// Picks the backend for a new upload of `size` bytes by `user_id`.
 ///
 /// `413` when the user's quota has no room for it, `500` on other failures.
@@ -191,10 +202,7 @@ pub(crate) async fn route_upload(
         .storage
         .route_upload(&state.db, user_id, size)
         .await
-        .map_err(|e| match e {
-            StorageError::Other(msg) if msg.contains("quota") => (StatusCode::PAYLOAD_TOO_LARGE, msg),
-            other => internal(other),
-        })
+        .map_err(quota_error)
 }
 
 /// A stored object that still needs its `files` row.
