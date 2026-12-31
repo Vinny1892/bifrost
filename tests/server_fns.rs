@@ -21,8 +21,10 @@ use tower::ServiceExt;
 
 use bifrost::api::{ADMIN_ONLY, NOT_AUTHENTICATED};
 use bifrost::models::{
-    EnrollResult, LoginResponse, LoginStep, Role, SecurityStatus, TotpEnrollmentView, UserInfo,
+    EnrollResult, LoginResponse, LoginStep, PasskeyChallenge, Role, SecurityStatus,
+    TotpEnrollmentView, UserInfo,
 };
+use serde_json::Value;
 use bifrost::server::{auth, challenges::MFA_COOKIE, db, totp};
 
 const PASSWORD: &str = "correct-horse-battery";
@@ -409,6 +411,147 @@ async fn session_enrollment(app: &Router, pool: &SqlitePool) {
     assert!(text.contains("step-up required"), "{text}");
 }
 
+const PASSKEY_FAILED: &str = "passkey verification failed";
+
+async fn attempts(pool: &SqlitePool, mfa_cookie: &str) -> i64 {
+    let id = mfa_cookie.strip_prefix(&format!("{MFA_COOKIE}=")).unwrap();
+    sqlx::query_scalar("SELECT attempts FROM auth_challenges WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn passkey_count(pool: &SqlitePool, user_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Anyone may start a passkey login; no cookie is set (a pending
+/// second-factor cookie must survive it).
+async fn passkey_login_start_without_session_is_allowed(app: &Router) -> PasskeyChallenge {
+    let (status, headers, text) = call_full(app, "passkey_login_start", "{}", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(set_cookies(&headers).is_empty(), "no cookie: {headers:?}");
+    let started: PasskeyChallenge = serde_json::from_str(&text).unwrap();
+    assert_eq!(started.challenge_id.len(), 64);
+    let v: Value = serde_json::from_str(&started.options).unwrap();
+    assert_eq!(v["mediation"], "conditional");
+    assert_eq!(v["publicKey"]["allowCredentials"], serde_json::json!([]));
+    assert_eq!(v["publicKey"]["userVerification"], "required");
+    assert_eq!(v["publicKey"]["rpId"], "localhost");
+    started
+}
+
+async fn passkey_login_finish_with_garbage_is_401_not_500(app: &Router) {
+    let started = passkey_login_start_without_session_is_allowed(app).await;
+    for credential in ["garbage", "{}", r#"{"id":"x","rawId":"x","type":"public-key"}"#] {
+        let body = serde_json::json!({ "challenge_id": started.challenge_id, "credential": credential });
+        let (status, headers, text) = call_full(app, "passkey_login_finish", &body.to_string(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{credential}: {text}");
+        assert!(text.contains(PASSKEY_FAILED), "{credential}: {text}");
+        assert!(cookie_set(&headers, auth::SESSION_COOKIE).is_none());
+    }
+    let body = serde_json::json!({ "challenge_id": "nope", "credential": "{}" });
+    let (status, text) = call(app, "passkey_login_finish", &body.to_string(), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+}
+
+/// The passkey second factor works only on an `Mfa` challenge; a failed
+/// assertion counts like a wrong code.
+async fn passkey_factor_guards(app: &Router, pool: &SqlitePool) {
+    let garbage = serde_json::json!({ "credential": "garbage" }).to_string();
+    for (name, body) in [("passkey_factor_start", "{}"), ("passkey_factor_finish", garbage.as_str())] {
+        let (status, text) = call(app, name, body, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {text}");
+        assert!(text.contains("login expired"), "{name}: {text}");
+    }
+
+    user_with_totp(pool, "pk-totp@example.com", Role::User).await;
+    let mfa = mfa_login(app, "pk-totp@example.com").await;
+    let (status, text) = call(app, "passkey_factor_start", "{}", Some(&mfa)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("no passkeys"), "{text}");
+
+    let (status, headers, text) = call_full(app, "passkey_factor_finish", &garbage, Some(&mfa)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(text.contains(PASSKEY_FAILED), "{text}");
+    assert!(cookie_set(&headers, auth::SESSION_COOKIE).is_none());
+    assert_eq!(attempts(pool, &mfa).await, 1);
+}
+
+async fn passkey_registration_guards(app: &Router, pool: &SqlitePool) {
+    // Settings, first factor: options for a discoverable, verified passkey.
+    let user = auth::create_user(pool, "pk-self@example.com", PASSWORD, Role::User).await.unwrap();
+    let session = auth::login(pool, "pk-self@example.com", PASSWORD).await.unwrap();
+    let cookie = format!("{}={}", auth::SESSION_COOKIE, session.token);
+    let (status, text) = call(app, "passkey_register_start", "{}", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let started: PasskeyChallenge = serde_json::from_str(&text).unwrap();
+    assert_eq!(started.challenge_id.len(), 64);
+    let v: Value = serde_json::from_str(&started.options).unwrap();
+    assert_eq!(v["publicKey"]["authenticatorSelection"]["residentKey"], "required");
+    assert_eq!(v["publicKey"]["authenticatorSelection"]["userVerification"], "required");
+    assert_eq!(v["publicKey"]["user"]["name"], "pk-self@example.com");
+    assert_eq!(v["publicKey"]["rp"]["name"], "Bifrost");
+
+    let finish = |name: &str, credential: &str| {
+        serde_json::json!({ "challenge_id": started.challenge_id, "name": name, "credential": credential })
+            .to_string()
+    };
+    let (status, text) = call(app, "passkey_register_finish", &finish(&"x".repeat(61), "{}"), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    let (status, text) = call(app, "passkey_register_finish", &finish("Laptop", "garbage"), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(text.contains(PASSKEY_FAILED), "{text}");
+    assert_eq!(passkey_count(pool, &user.id).await, 0);
+
+    // With a factor already, adding a passkey needs a step-up (Task 6).
+    let (_, totp_secret) = user_with_totp(pool, "pk-has-factor@example.com", Role::User).await;
+    assert!(!totp_secret.is_empty());
+    let mfa = mfa_login(app, "pk-has-factor@example.com").await;
+    let (_, headers, text) = call_full(app, "verify_second_factor", &code_body(&code_for(&totp_secret)), Some(&mfa)).await;
+    let with_factor = cookie_set(&headers, auth::SESSION_COOKIE).unwrap_or_else(|| panic!("{text}"));
+    for (name, body) in [("passkey_register_start", "{}".to_owned()), ("passkey_register_finish", finish("", "{}"))] {
+        let (status, text) = call(app, name, &body, Some(&with_factor)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {text}");
+        assert!(text.contains("step-up required"), "{name}: {text}");
+    }
+
+    // Enrolment at login: the state stays in the Enroll challenge.
+    let enrollee = auth::create_user(pool, "pk-enroll@example.com", PASSWORD, Role::User).await.unwrap();
+    set_required(pool, true).await;
+    let mfa = mfa_login(app, "pk-enroll@example.com").await;
+    let (status, headers, text) = call_full(app, "passkey_register_start", "{}", Some(&mfa)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(set_cookies(&headers).is_empty(), "{headers:?}");
+    let started: PasskeyChallenge = serde_json::from_str(&text).unwrap();
+    assert!(started.challenge_id.is_empty(), "the cookie id is not echoed");
+    let v: Value = serde_json::from_str(&started.options).unwrap();
+    assert_eq!(v["publicKey"]["user"]["name"], "pk-enroll@example.com");
+    let id = mfa.strip_prefix(&format!("{MFA_COOKIE}=")).unwrap();
+    let state: String = sqlx::query_scalar("SELECT state_json FROM auth_challenges WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["email"], "pk-enroll@example.com", "the e-mail key survives");
+    assert!(state.get("passkey_reg").is_some());
+
+    let body = serde_json::json!({ "challenge_id": "", "name": "", "credential": "garbage" }).to_string();
+    let (status, headers, text) = call_full(app, "passkey_register_finish", &body, Some(&mfa)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(text.contains(PASSKEY_FAILED), "{text}");
+    assert!(cookie_set(&headers, auth::SESSION_COOKIE).is_none());
+    assert_eq!(attempts(pool, &mfa).await, 1);
+    assert_eq!(passkey_count(pool, &enrollee.id).await, 0);
+    set_required(pool, false).await;
+}
+
 async fn require_2fa_is_not_editable(app: &Router, pool: &SqlitePool, admin: &str) {
     for key in ["require_2fa", "require_2fa_guests"] {
         let body = serde_json::json!({ "key": key, "value": "true" }).to_string();
@@ -501,6 +644,11 @@ async fn server_functions_answer_401_and_403() {
         ("get_security_status", "{}"),
         ("enroll_totp_begin", "{}"),
         ("enroll_totp_confirm", r#"{"code":"123456"}"#),
+        ("passkey_register_start", "{}"),
+        (
+            "passkey_register_finish",
+            r#"{"challenge_id":"x","name":"k","credential":"{}"}"#,
+        ),
     ];
     for (name, body) in signed_in {
         let (status, text) = call(&app, name, body, None).await;
@@ -546,4 +694,9 @@ async fn server_functions_answer_401_and_403() {
     login_email_case_insensitive_through_factor(&app, &pool).await;
     session_enrollment(&app, &pool).await;
     enforced_enrollment_flow(&app, &pool).await;
+
+    // Passkeys.
+    passkey_login_finish_with_garbage_is_401_not_500(&app).await;
+    passkey_factor_guards(&app, &pool).await;
+    passkey_registration_guards(&app, &pool).await;
 }

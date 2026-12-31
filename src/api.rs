@@ -18,8 +18,8 @@ use dioxus::prelude::*;
 
 use crate::models::{
     AppConfigEntry, CreateSessionResponse, EnrollResult, FileInfo, IntegrationStatus,
-    LoginResponse, LoginStep, SecurityStatus, ShareLinkResponse, TotpEnrollmentView, UserInfo,
-    UserSummary,
+    LoginResponse, LoginStep, PasskeyChallenge, SecurityStatus, ShareLinkResponse,
+    TotpEnrollmentView, UserInfo, UserSummary,
 };
 
 /// Message returned when the request carries no valid session.
@@ -48,7 +48,7 @@ mod guard {
     use dioxus::prelude::ServerFnError;
 
     use crate::models::{Role, UserInfo};
-    use crate::server::{auth, challenges, db::global_pool};
+    use crate::server::{auth, challenges, db::global_pool, passkeys};
 
     /// Logs `e` and returns a generic error for the client.
     pub fn internal(e: impl std::fmt::Display) -> ServerFnError {
@@ -115,6 +115,32 @@ mod guard {
 
     pub fn cookie_secure() -> bool {
         crate::server::config::global().server.cookie_secure()
+    }
+
+    /// `400 Bad Request` with a message for the user.
+    pub fn bad_request(message: &str) -> ServerFnError {
+        ServerFnError::ServerError {
+            message: message.to_owned(),
+            code: 400,
+            details: None,
+        }
+    }
+
+    /// The WebAuthn relying party of `server.base_url`, built per call; `400
+    /// "passkeys unavailable on this host"` when it has no domain name.
+    pub fn webauthn() -> Result<webauthn_rs::Webauthn, ServerFnError> {
+        passkeys::webauthn(&crate::server::config::global().server.base_url)
+            .map_err(|_| bad_request(passkeys::UNAVAILABLE))
+    }
+
+    /// Maps a passkey ceremony error: a failed verification is `401`, never
+    /// `500`; anything else is internal.
+    pub fn passkey_error(e: anyhow::Error) -> ServerFnError {
+        match e.to_string().as_str() {
+            passkeys::VERIFICATION_FAILED => unauthorized(passkeys::VERIFICATION_FAILED),
+            passkeys::NO_PASSKEYS => bad_request(passkeys::NO_PASSKEYS),
+            _ => internal(e),
+        }
     }
 
     /// `429` for a locked-out login (password or code).
@@ -391,25 +417,259 @@ pub async fn enroll_totp_confirm(code: String) -> Result<EnrollResult, ServerFnE
     }
 }
 
+// ── Passkeys ──────────────────────────────────────────────────────────────────
+
+/// Starts a passwordless passkey login (conditional UI or the button). No
+/// session and no cookie: the challenge id travels in the body, so a pending
+/// second-factor or enrolment cookie is left alone. The options carry
+/// `mediation: "conditional"`; the button path strips it.
+#[server]
+pub async fn passkey_login_start() -> Result<PasskeyChallenge, ServerFnError> {
+    use crate::server::{auth, db::global_pool, passkeys};
+
+    let headers = guard::headers().await?;
+    if !auth::passkey_start_allowed(&headers) {
+        return Err(guard::too_many("too many login attempts, try again in a minute"));
+    }
+    let wa = guard::webauthn()?;
+    let (challenge_id, options) = passkeys::login_start(global_pool(), &wa)
+        .await
+        .map_err(guard::internal)?;
+    Ok(PasskeyChallenge { challenge_id, options })
+}
+
+/// Finishes a passkey login and sets the session cookie. Any failure is `401
+/// "passkey verification failed"`; the challenge is used up either way.
+#[server]
+pub async fn passkey_login_finish(
+    challenge_id: String,
+    credential: String,
+) -> Result<LoginResponse, ServerFnError> {
+    use crate::server::{auth, db::global_pool, passkeys};
+
+    let headers = guard::headers().await?;
+    if !auth::login_allowed(&headers) {
+        return Err(guard::too_many("too many login attempts, try again in a minute"));
+    }
+    let wa = guard::webauthn()?;
+    let pool = global_pool();
+    let user_id = passkeys::login_finish(pool, &wa, &challenge_id, &credential)
+        .await
+        .map_err(guard::passkey_error)?;
+    let resp = auth::create_session_with_factor(pool, &user_id, false)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "user not found" => guard::unauthorized(passkeys::VERIFICATION_FAILED),
+            _ => guard::internal(e),
+        })?;
+    guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
+    Ok(LoginResponse {
+        token: String::new(),
+        ..resp
+    })
+}
+
+/// Starts finishing a password login with a passkey instead of a code: an
+/// assertion limited to that user's passkeys, kept in the `Mfa` challenge.
+/// Returns the options JSON.
+#[server]
+pub async fn passkey_factor_start() -> Result<String, ServerFnError> {
+    use crate::server::{challenges::ChallengeKind, db::global_pool, passkeys};
+
+    let headers = guard::headers().await?;
+    let pending = guard::pending_challenge(&headers, ChallengeKind::Mfa).await?;
+    let wa = guard::webauthn()?;
+    passkeys::factor_start(global_pool(), &wa, &pending.user_id, &pending.id)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "challenge expired" => guard::unauthorized(LOGIN_EXPIRED),
+            _ => guard::passkey_error(e),
+        })
+}
+
+/// Finishes a password login with the passkey assertion; sets the session
+/// cookie. A failed assertion counts like a wrong code (challenge attempts
+/// and the per-(e-mail, IP) lockout).
+#[server]
+pub async fn passkey_factor_finish(credential: String) -> Result<LoginResponse, ServerFnError> {
+    use crate::server::{auth, challenges, challenges::ChallengeKind, db::global_pool, passkeys};
+
+    let headers = guard::headers().await?;
+    let pending = guard::pending_challenge(&headers, ChallengeKind::Mfa).await?;
+    let client_ip = auth::client_ip(&headers);
+    let key = auth::failure_key(&pending.email_key, client_ip.as_deref());
+    if auth::is_locked_out(&key) {
+        return Err(guard::locked_out());
+    }
+    let wa = guard::webauthn()?;
+    let pool = global_pool();
+    if let Err(e) = passkeys::factor_finish(pool, &wa, &pending.user_id, &pending.id, &credential).await {
+        if e.to_string() != passkeys::VERIFICATION_FAILED {
+            return Err(guard::internal(e));
+        }
+        challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
+        auth::record_failure(&key);
+        return Err(guard::unauthorized(passkeys::VERIFICATION_FAILED));
+    }
+
+    let challenge = challenges::take(pool, &pending.id, ChallengeKind::Mfa)
+        .await
+        .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+    if challenge.user_id.as_deref() != Some(pending.user_id.as_str()) {
+        return Err(guard::unauthorized(LOGIN_EXPIRED));
+    }
+    let resp = auth::create_session_with_factor(pool, &pending.user_id, false)
+        .await
+        .map_err(|e| match e.to_string().as_str() {
+            "user not found" => guard::unauthorized(LOGIN_EXPIRED),
+            _ => guard::internal(e),
+        })?;
+    auth::clear_failures(&key);
+    guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
+    Ok(LoginResponse {
+        token: String::new(),
+        ..resp
+    })
+}
+
+/// Starts adding a passkey: from Settings (signed in; returns a
+/// `challenge_id` to send back), or from a login that must enrol (the state
+/// stays in the `Enroll` challenge; `challenge_id` is empty).
+#[server]
+pub async fn passkey_register_start() -> Result<PasskeyChallenge, ServerFnError> {
+    use crate::models::Role;
+    use crate::server::{challenges, challenges::ChallengeKind, db::global_pool, passkeys, totp};
+
+    let headers = guard::headers().await?;
+    let pool = global_pool();
+    let enroller = guard::enroller(&headers).await?;
+    let wa = guard::webauthn()?;
+    match enroller {
+        guard::Enroller::Session { user, .. } => {
+            // Adding to an existing factor needs a fresh second factor;
+            // Task 6 relaxes this hard refusal to "unless a step-up exists".
+            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
+                return Err(guard::forbidden(STEP_UP_REQUIRED));
+            }
+            let (challenge_id, options) = passkeys::register_start(pool, &wa, &user)
+                .await
+                .map_err(guard::internal)?;
+            Ok(PasskeyChallenge { challenge_id, options })
+        }
+        guard::Enroller::Challenge(pending) => {
+            // Only the password was proven: never add to an existing factor.
+            if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
+                return Err(guard::unauthorized(LOGIN_EXPIRED));
+            }
+            let challenge = challenges::get(pool, &pending.id, ChallengeKind::Enroll)
+                .await
+                .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+            let (email, role): (String, String) =
+                sqlx::query_as("SELECT email, role FROM users WHERE id = ?")
+                    .bind(&pending.user_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(guard::internal)?
+                    .ok_or_else(|| guard::unauthorized(LOGIN_EXPIRED))?;
+            let user = UserInfo {
+                id: pending.user_id,
+                email,
+                role: role.parse::<Role>().map_err(guard::internal)?,
+            };
+            let options = passkeys::register_start_in(pool, &wa, &user, &challenge)
+                .await
+                .map_err(guard::internal)?;
+            Ok(PasskeyChallenge { challenge_id: String::new(), options })
+        }
+    }
+}
+
+/// Saves the new passkey. If it is the account's first factor, the user's
+/// other sessions are signed out and fresh recovery codes are returned (else
+/// an empty list). On the enrolment-at-login path it also starts the session
+/// (`signed_in: true`); `challenge_id` is ignored there.
+#[server]
+pub async fn passkey_register_finish(
+    challenge_id: String,
+    name: String,
+    credential: String,
+) -> Result<EnrollResult, ServerFnError> {
+    use crate::server::{auth, challenges, challenges::ChallengeKind, db::global_pool, passkeys, totp};
+
+    let headers = guard::headers().await?;
+    let pool = global_pool();
+    let enroller = guard::enroller(&headers).await?;
+    let wa = guard::webauthn()?;
+    let name = passkeys::clean_name(&name).map_err(|e| guard::bad_request(&e.to_string()))?;
+    match enroller {
+        guard::Enroller::Session { user, token } => {
+            // See passkey_register_start: Task 6 adds the step-up.
+            if totp::has_any_factor(pool, &user.id).await.map_err(guard::internal)? {
+                return Err(guard::forbidden(STEP_UP_REQUIRED));
+            }
+            passkeys::register_finish(pool, &wa, &user.id, &challenge_id, &name, &credential)
+                .await
+                .map_err(guard::passkey_error)?;
+            let recovery_codes = totp::regenerate_recovery_codes(pool, &user.id)
+                .await
+                .map_err(guard::internal)?;
+            auth::revoke_other_sessions(pool, &user.id, &token)
+                .await
+                .map_err(guard::internal)?;
+            Ok(EnrollResult { recovery_codes, signed_in: false })
+        }
+        guard::Enroller::Challenge(pending) => {
+            if totp::has_any_factor(pool, &pending.user_id).await.map_err(guard::internal)? {
+                return Err(guard::unauthorized(LOGIN_EXPIRED));
+            }
+            let challenge = challenges::get(pool, &pending.id, ChallengeKind::Enroll)
+                .await
+                .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+            let passkey = match passkeys::verify_registration(&wa, &challenge.state_json, &credential) {
+                Ok(passkey) => passkey,
+                Err(e) => {
+                    if e.to_string() != passkeys::VERIFICATION_FAILED {
+                        return Err(guard::internal(e));
+                    }
+                    challenges::fail(pool, &pending.id).await.map_err(guard::internal)?;
+                    return Err(guard::unauthorized(passkeys::VERIFICATION_FAILED));
+                }
+            };
+            // Single use: only one concurrent finisher stores the passkey.
+            challenges::take(pool, &pending.id, ChallengeKind::Enroll)
+                .await
+                .map_err(|_| guard::unauthorized(LOGIN_EXPIRED))?;
+            passkeys::store(pool, &pending.user_id, &name, &passkey)
+                .await
+                .map_err(guard::passkey_error)?;
+            let recovery_codes = totp::regenerate_recovery_codes(pool, &pending.user_id)
+                .await
+                .map_err(guard::internal)?;
+            // First factor: sign out every older session, then start this one,
+            // only if the user and the factor still exist.
+            let resp = auth::create_session_with_factor(pool, &pending.user_id, true)
+                .await
+                .map_err(|e| match e.to_string().as_str() {
+                    "user not found" => guard::unauthorized(LOGIN_EXPIRED),
+                    _ => guard::internal(e),
+                })?;
+            let client_ip = auth::client_ip(&headers);
+            auth::clear_failures(&auth::failure_key(&pending.email_key, client_ip.as_deref()));
+            guard::set_cookie(auth::session_cookie(&resp.token, guard::cookie_secure()));
+            Ok(EnrollResult { recovery_codes, signed_in: true })
+        }
+    }
+}
+
 /// The signed-in user's second factors and whether their role requires one.
 #[server]
 pub async fn get_security_status() -> Result<SecurityStatus, ServerFnError> {
-    use crate::models::PasskeyInfo;
-    use crate::server::{db::global_pool, mfa_policy, totp};
+    use crate::server::{db::global_pool, mfa_policy, passkeys, totp};
 
     let (user, _) = guard::current_user().await?;
     let pool = global_pool();
     let totp = totp::is_enabled(pool, &user.id).await.map_err(guard::internal)?;
-    let passkeys = sqlx::query_as::<_, (String, String, String, Option<String>)>(
-        "SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY created_at",
-    )
-    .bind(&user.id)
-    .fetch_all(pool)
-    .await
-    .map_err(guard::internal)?
-    .into_iter()
-    .map(|(id, name, created_at, last_used_at)| PasskeyInfo { id, name, created_at, last_used_at })
-    .collect();
+    let passkeys = passkeys::list(pool, &user.id).await.map_err(guard::internal)?;
     let recovery_left: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM recovery_codes WHERE user_id = ? AND used_at IS NULL",
     )

@@ -96,6 +96,18 @@ pub struct PasskeyInfo {
     pub last_used_at: Option<String>,
 }
 
+/// A started passkey ceremony: the options for `navigator.credentials` and
+/// the id the finishing call must send back. `challenge_id` is empty when the
+/// ceremony lives in the `bifrost_mfa` challenge (enrolment at login).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Built by the server; the browser pages that read it come with the 2FA UI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct PasskeyChallenge {
+    pub challenge_id: String,
+    /// JSON of the WebAuthn options (`{"publicKey": …}`).
+    pub options: String,
+}
+
 /// The signed-in user's second factors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Built by the server; the browser pages that read it come with the 2FA UI.

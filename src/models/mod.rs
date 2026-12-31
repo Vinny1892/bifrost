@@ -9,8 +9,8 @@ pub mod file;
 pub mod session;
 
 pub use auth::{
-    EnrollResult, LoginResponse, LoginStep, Role, SecurityStatus, TotpEnrollmentView, UserInfo,
-    UserSummary,
+    EnrollResult, LoginResponse, LoginStep, PasskeyChallenge, Role, SecurityStatus,
+    TotpEnrollmentView, UserInfo, UserSummary,
 };
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub use auth::PasskeyInfo;

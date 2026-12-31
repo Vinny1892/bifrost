@@ -231,6 +231,22 @@ pub fn login_allowed(headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
+/// Passkey login starts allowed per client IP in [`IP_WINDOW`]. Looser than
+/// [`MAX_ATTEMPTS_PER_IP`]: the login page re-arms the conditional request
+/// every few minutes and a start proves nothing.
+pub const MAX_PASSKEY_STARTS_PER_IP: usize = 30;
+
+static PASSKEY_START_LIMITER: std::sync::LazyLock<RateLimiter> =
+    std::sync::LazyLock::new(|| RateLimiter::new(MAX_PASSKEY_STARTS_PER_IP, IP_WINDOW));
+
+/// Per-IP throttle of `passkey_login_start`, like [`login_allowed`].
+pub fn passkey_start_allowed(headers: &axum::http::HeaderMap) -> bool {
+    match client_ip(headers) {
+        Some(ip) => PASSKEY_START_LIMITER.allow(&ip),
+        None => true,
+    }
+}
+
 /// Rate-limit/lockout bucket key for one client address. A subscriber
 /// normally owns a whole IPv6 /64 and can rotate through it freely, so IPv6
 /// collapses to its /64; IPv4-mapped IPv6 collapses to the IPv4 address.
@@ -889,5 +905,18 @@ mod tests {
         assert!(!login_allowed(&h));
         // No proxy header: left to the per-e-mail lockout.
         assert!(login_allowed(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn passkey_starts_have_their_own_looser_limit() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.77"));
+        for _ in 0..MAX_PASSKEY_STARTS_PER_IP {
+            assert!(passkey_start_allowed(&h));
+        }
+        assert!(!passkey_start_allowed(&h));
+        // Separate bucket: the password login from that IP is untouched.
+        assert!(login_allowed(&h));
     }
 }

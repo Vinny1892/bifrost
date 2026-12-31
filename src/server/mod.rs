@@ -16,6 +16,7 @@
 //! | [`challenges`] | Short-lived 2FA and passkey challenges |
 //! | [`totp`] | TOTP codes, recovery codes and factor lookup |
 //! | [`mfa_policy`] | Who must use 2FA, and resetting a user's factors |
+//! | [`passkeys`] | WebAuthn passkeys: registration, login, second factor |
 //! | [`ice`] | STUN/TURN configuration for WebRTC peers |
 //! | [`csrf`] | Origin / Sec-Fetch-Site / Content-Type guard (CSRF, CSWSH) |
 
@@ -29,6 +30,7 @@ pub mod download;
 pub mod ice;
 pub mod integrations;
 pub mod mfa_policy;
+pub mod passkeys;
 pub mod sessions;
 pub mod signaling;
 pub mod storage;
