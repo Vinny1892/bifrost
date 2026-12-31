@@ -25,9 +25,9 @@ pub struct FileUploaderProps {
 ///
 /// Files up to 32 MiB go in one `POST /api/upload`. Bigger ones go in chunks
 /// (`/api/upload/chunked`, see `server::chunked`), because Cloudflare refuses
-/// any request over 100 MB: chunks are sent in order, each retried up to 3
-/// times with a growing wait on network errors and 408/429/502/503/504, and on
-/// failure the upload is aborted.
+/// any request over 100 MB: chunks are sent in order, each retried with a
+/// growing wait (3 times on network errors and 502/503/504, for up to a minute
+/// on 408/429), and on failure the upload is aborted.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const UPLOAD_JS: &str = r#"
 window.bifrostUpload = window.bifrostUpload || function (files, send) {
@@ -73,8 +73,8 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
       const offset = i * init.chunk_size;
       const blob = file.slice(offset, Math.min(offset + init.chunk_size, file.size));
       let r;
-      for (let attempt = 0; attempt <= RETRIES; attempt++) {
-        if (attempt > 0) await sleep(1000 * 2 ** (attempt - 1));
+      const started = Date.now();
+      for (let tries = 1; ; tries++) {
         r = await request("PUT", `${base}/${i}`, blob, "application/octet-stream",
           (n) => percent(offset + n, file.size));
         // Only a broken connection, a stalled chunk (408), a rate limit or
@@ -82,6 +82,12 @@ window.bifrostUpload = window.bifrostUpload || function (files, send) {
         // retried. Other answers (400/413/500…) are final: on a 500 Bifrost
         // has already dropped the upload.
         if (![0, 408, 429, 502, 503, 504].includes(r.status)) break;
+        // 408/429 can last until an old request times out on the server
+        // (up to 30 s): keep trying for a minute, waits capped at 5 s.
+        // Other errors get RETRIES more tries.
+        const patient = r.status === 408 || r.status === 429;
+        if (patient ? Date.now() - started >= 60000 : tries > RETRIES) break;
+        await sleep(Math.min(1000 * 2 ** (tries - 1), 5000));
       }
       if (r.status !== 200) {
         request("DELETE", base);

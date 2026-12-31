@@ -488,6 +488,13 @@ async fn store_chunk(
     };
     // Borrowed, not moved, so the rest can still be read after an overflow.
     let mut data = body.into_data_stream();
+    // Taken before the body timers start, so waiting for a slot does not
+    // count against the chunk's 10 minutes. Only the S3 writer buffers the
+    // chunk in memory; local streams to disk.
+    let permit = match session.backend_kind {
+        BackendKind::S3 => Some(state.uploads.inner.writing.acquire().await.map_err(internal)?),
+        BackendKind::Local => None,
+    };
     let flags = ChunkFlags::default();
     let stream: ByteStream<'_> = {
         let flags = flags.clone();
@@ -522,11 +529,6 @@ async fn store_chunk(
         ))
     };
 
-    // Only the S3 writer buffers the chunk in memory; local streams to disk.
-    let permit = match session.backend_kind {
-        BackendKind::S3 => Some(state.uploads.inner.writing.acquire().await.map_err(internal)?),
-        BackendKind::Local => None,
-    };
     let Some(writer) = session.writer.as_mut() else {
         return Err(not_found());
     };
