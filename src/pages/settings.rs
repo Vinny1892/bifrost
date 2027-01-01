@@ -18,8 +18,9 @@ use crate::api::{
     get_integrations, get_security_status, get_session_user, list_users, reset_user_2fa,
     reset_user_password, save_r2, save_turn, set_app_config, set_mfa_required, set_user_quota,
 };
-use crate::components::step_up::{use_step_up_provider, StepUp, StepUpDialog, DIALOG, OVERLAY};
-use crate::components::two_factor::{clean_error, LINK, TEXT};
+use crate::components::step_up::{use_step_up_provider, StepUp, StepUpDialog, OVERLAY};
+use crate::components::switch::Switch;
+use crate::components::two_factor::{clean_error, TEXT};
 use crate::models::{IntegrationSource, Role, SecurityStatus};
 
 use super::security::SecuritySection;
@@ -217,9 +218,17 @@ pub fn Settings() -> Element {
         _ => Default::default(),
     };
 
+    let mut tab = use_signal(|| Tab::Conta);
+    let tabs: &[Tab] = if is_admin {
+        &[Tab::Conta, Tab::Seguranca, Tab::Usuarios, Tab::Integracoes, Tab::Servidor]
+    } else {
+        &[Tab::Conta, Tab::Seguranca]
+    };
+    let current = if tabs.contains(&tab()) { tab() } else { Tab::Conta };
+
     rsx! {
         div { class: "page-wrapper",
-            div { class: "max-w-2xl mx-auto px-4 py-10 flex flex-col gap-8",
+            div { class: "max-w-5xl mx-auto px-4 py-10 flex flex-col gap-8",
                 div { class: "flex flex-col gap-1",
                     div { class: "flex items-center gap-[0.55rem] mb-1",
                         span { class: "w-[6px] h-[6px] rounded-full bg-[var(--accent)] shadow-[0_0_8px_var(--accent)] shrink-0" }
@@ -235,14 +244,31 @@ pub fn Settings() -> Element {
                     }
                 }
 
-                AccountSection { email: my_email.clone() }
-                SecuritySection { email: my_email.clone(), security }
-
-                if is_admin {
-                    MfaPolicySection { security }
-                    UsersSection { my_id }
-                    IntegrationsSection {}
-                    ServerConfigSections {}
+                div { class: "flex flex-col md:flex-row gap-6 md:gap-10",
+                    nav { class: "flex md:flex-col gap-1 overflow-x-auto md:w-48 shrink-0 md:sticky md:top-6 md:self-start",
+                        for t in tabs.iter().copied() {
+                            button {
+                                key: "{t.label()}",
+                                r#type: "button",
+                                class: if t == current { TAB_ON } else { TAB_OFF },
+                                aria_current: if t == current { "page" } else { "false" },
+                                onclick: move |_| tab.set(t),
+                                "{t.label()}"
+                            }
+                        }
+                    }
+                    div { class: "flex-1 min-w-0 flex flex-col gap-6",
+                        match current {
+                            Tab::Conta => rsx! { AccountSection { email: my_email.clone() } },
+                            Tab::Seguranca => rsx! { SecuritySection { email: my_email.clone(), security } },
+                            Tab::Usuarios => rsx! { UsersSection { my_id: my_id.clone() } },
+                            Tab::Integracoes => rsx! { IntegrationsSection {} },
+                            Tab::Servidor => rsx! {
+                                MfaPolicySection { security }
+                                ServerConfigSections {}
+                            },
+                        }
+                    }
                 }
             }
             StepUpDialog { email: my_email }
@@ -255,9 +281,33 @@ pub fn Settings() -> Element {
 pub(super) const CARD: &str = "bg-[var(--surface)] border border-[var(--border)] rounded-lg p-6 flex flex-col gap-5 hover:border-[var(--border-lit)] transition-colors";
 pub(super) const H2: &str = "text-[0.82rem] font-medium tracking-[0.18em] uppercase text-[var(--text-bright)]";
 pub(super) const INPUT: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
-pub(super) const BTN: &str = "bg-[var(--accent-dim)] border border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50";
-const BTN_OFF: &str = "border border-[var(--border)] text-[var(--text-muted)] font-medium text-[0.72rem] tracking-[0.15em] uppercase px-4 py-[0.4rem] rounded cursor-pointer hover:border-[var(--accent)] transition-all disabled:opacity-50";
-pub(super) const BTN_DANGER: &str = "border border-[var(--error)] text-[var(--error)] text-[0.68rem] tracking-[0.12em] uppercase px-3 py-[0.3rem] rounded cursor-pointer hover:bg-[var(--error-dim)] transition-all";
+pub(super) const BTN: &str = "inline-flex items-center justify-center h-9 min-w-[7rem] px-4 shrink-0 whitespace-nowrap rounded border bg-[var(--accent-dim)] border-[var(--accent)] text-[var(--accent)] font-medium text-[0.72rem] tracking-[0.15em] uppercase cursor-pointer hover:bg-[rgba(110,114,251,0.2)] transition-all disabled:opacity-50 disabled:cursor-not-allowed";
+pub(super) const BTN_SECONDARY: &str = "inline-flex items-center justify-center h-9 min-w-[7rem] px-4 shrink-0 whitespace-nowrap rounded border bg-transparent border-[var(--border-lit)] text-[var(--text)] font-medium text-[0.72rem] tracking-[0.15em] uppercase cursor-pointer hover:border-[var(--accent)] hover:text-[var(--accent)] transition-all disabled:opacity-50 disabled:cursor-not-allowed";
+pub(super) const BTN_DANGER: &str = "inline-flex items-center justify-center h-9 min-w-[7rem] px-4 shrink-0 whitespace-nowrap rounded border bg-transparent border-[var(--error)] text-[var(--error)] font-medium text-[0.72rem] tracking-[0.15em] uppercase cursor-pointer hover:bg-[var(--error-dim)] transition-all disabled:opacity-50 disabled:cursor-not-allowed";
+const TAB_ON: &str = "text-left whitespace-nowrap rounded px-3 py-2 text-[0.75rem] tracking-[0.15em] uppercase bg-[var(--accent-dim)] text-[var(--accent)] border border-[var(--accent)] cursor-pointer";
+const TAB_OFF: &str = "text-left whitespace-nowrap rounded px-3 py-2 text-[0.75rem] tracking-[0.15em] uppercase text-[var(--text-muted)] border border-transparent hover:text-[var(--text)] hover:bg-[var(--surface)] cursor-pointer";
+const PANEL: &str = "w-full max-w-lg max-h-full overflow-y-auto bg-[var(--surface)] border border-[var(--border-lit)] rounded-lg p-6 flex flex-col gap-6";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Conta,
+    Seguranca,
+    Usuarios,
+    Integracoes,
+    Servidor,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Conta => "Conta",
+            Tab::Seguranca => "Segurança",
+            Tab::Usuarios => "Usuários",
+            Tab::Integracoes => "Integrações",
+            Tab::Servidor => "Servidor",
+        }
+    }
+}
 pub(super) const LABEL: &str = "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--text-muted)]";
 
 /// Strips the transport prefixes from a server-function error.
@@ -387,18 +437,14 @@ fn MfaPolicySection(security: Resource<Result<SecurityStatus, ServerFnError>>) -
                         ] {
                             div { key: "{guests}", class: "flex items-center justify-between gap-3",
                                 span { class: "text-[0.85rem] text-[var(--text)]", "{label}" }
-                                button {
-                                    class: if on { "{BTN} shrink-0" } else { "{BTN_OFF} shrink-0" },
-                                    r#type: "button",
-                                    role: "switch",
-                                    aria_checked: "{on}",
-                                    aria_label: label,
+                                Switch {
+                                    on,
+                                    label,
                                     disabled: busy(),
-                                    onclick: {
+                                    onchange: {
                                         let mut toggle = toggle;
-                                        move |_| toggle((guests, !on))
+                                        move |value: bool| toggle((guests, value))
                                     },
-                                    if on { "Ligado" } else { "Desligado" }
                                 }
                             }
                         }
@@ -413,15 +459,121 @@ fn MfaPolicySection(security: Resource<Result<SecurityStatus, ServerFnError>>) -
 
 // ── Users (admin) ─────────────────────────────────────────────────────────────
 
+fn quota_label(quota: Option<i64>) -> String {
+    match quota {
+        None => "padrão".to_owned(),
+        Some(0) => "ilimitado".to_owned(),
+        Some(b) => format_bytes(b.max(0) as u64),
+    }
+}
+
+fn role_label(role: &Role) -> &'static str {
+    match role {
+        Role::Admin => "Admin",
+        Role::User => "Usuário",
+        Role::Guest => "Convidado",
+    }
+}
+
 #[component]
 fn UsersSection(my_id: String) -> Element {
-    let step_up = use_context::<StepUp>();
     let mut users = use_resource(list_users);
+    let mut adding = use_signal(|| false);
+    let mut open = use_signal(|| Option::<String>::None);
+    let mut state = use_signal(|| Option::<Result<String, String>>::None);
+
+    let mut changed = move |msg: Result<String, String>| {
+        state.set(Some(msg));
+        users.restart();
+    };
+
+    let list = match users.read().as_ref() {
+        Some(Ok(list)) => Some(list.clone()),
+        _ => None,
+    };
+    let selected = open().and_then(|id| list.as_ref()?.iter().find(|u| u.id == id).cloned());
+
+    rsx! {
+        div { class: CARD,
+            div { class: "flex items-center justify-between gap-3",
+                div { class: "flex items-baseline gap-3",
+                    h2 { class: H2, "Usuários" }
+                    if let Some(list) = &list {
+                        span { class: "text-[0.75rem] text-[var(--text-muted)]", "{list.len()}" }
+                    }
+                }
+                button { class: BTN, r#type: "button", onclick: move |_| adding.set(true), "Adicionar usuário" }
+            }
+
+            match users.read().as_ref() {
+                None => rsx! { span { class: TEXT, "Carregando usuários…" } },
+                Some(Err(e)) => rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{clean_err(e)}" } },
+                Some(Ok(list)) => rsx! {
+                    div { class: "flex flex-col",
+                        div { class: "hidden md:grid grid-cols-[1fr_7rem_11rem_1rem] gap-4 px-3 pb-2 border-b border-[var(--border)]",
+                            span { class: LABEL, "E-mail" }
+                            span { class: LABEL, "Papel" }
+                            span { class: LABEL, "Uso" }
+                            span {}
+                        }
+                        for u in list.clone() {
+                            button {
+                                key: "{u.id}",
+                                r#type: "button",
+                                class: "grid grid-cols-[1fr_auto] md:grid-cols-[1fr_7rem_11rem_1rem] items-center gap-x-4 gap-y-1 px-3 py-3 text-left border-b border-[var(--border)] bg-transparent cursor-pointer hover:bg-[var(--surface-2)] transition-colors",
+                                onclick: {
+                                    let id = u.id.clone();
+                                    move |_| open.set(Some(id.clone()))
+                                },
+                                span { class: "flex items-center gap-2 min-w-0",
+                                    span { class: "truncate text-[0.85rem] text-[var(--text-bright)]", "{u.email}" }
+                                    if u.id == my_id {
+                                        span { class: "text-[0.62rem] tracking-[0.12em] uppercase text-[var(--text-muted)] border border-[var(--border)] rounded px-[0.35rem] py-[0.05rem]", "você" }
+                                    }
+                                }
+                                span { class: "text-[0.75rem] text-[var(--text-muted)] md:order-none order-3", "{role_label(&u.role)}" }
+                                span { class: "text-[0.75rem] text-[var(--text-muted)] md:order-none order-4",
+                                    "{format_bytes(u.used_bytes.max(0) as u64)} de {quota_label(u.quota_bytes)}"
+                                }
+                                span { class: "text-[var(--text-muted)] text-right", "›" }
+                            }
+                        }
+                    }
+                },
+            }
+
+            Status { state: state() }
+        }
+
+        if adding() {
+            AddUserDialog {
+                on_close: move |_| adding.set(false),
+                on_created: move |msg: String| {
+                    adding.set(false);
+                    changed(Ok(msg));
+                },
+            }
+        }
+
+        if let Some(user) = selected {
+            UserPanel {
+                key: "{user.id}",
+                own: user.id == my_id,
+                user,
+                on_close: move |_| open.set(None),
+                on_change: move |msg: Result<String, String>| changed(msg),
+            }
+        }
+    }
+}
+
+#[component]
+fn AddUserDialog(on_close: EventHandler<()>, on_created: EventHandler<String>) -> Element {
+    let step_up = use_context::<StepUp>();
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut admin = use_signal(|| false);
-    let mut state = use_signal(|| Option::<Result<String, String>>::None);
-    // One request at a time, so a double submit opens one step-up dialog.
+    let mut error = use_signal(|| Option::<String>::None);
     let mut busy = use_signal(|| false);
 
     let create = move |evt: Event<FormData>| {
@@ -430,73 +582,65 @@ fn UsersSection(my_id: String) -> Element {
             return;
         }
         busy.set(true);
+        error.set(None);
         let (e, p, a) = (email.read().clone(), password.read().clone(), *admin.read());
         spawn(async move {
             let result = step_up.run(|| create_user(e.clone(), p.clone(), a)).await;
             busy.set(false);
-            let Some(result) = result else { return };
             match result {
-                Ok(u) => {
-                    email.set(String::new());
-                    password.set(String::new());
-                    admin.set(false);
-                    state.set(Some(Ok(format!("Created {}", u.email))));
-                    users.restart();
-                }
-                Err(e) => state.set(Some(Err(e))),
+                Some(Ok(u)) => on_created.call(format!("{} criado", u.email)),
+                Some(Err(msg)) => error.set(Some(msg)),
+                None => {}
             }
         });
     };
 
     rsx! {
-        div { class: CARD,
-            h2 { class: H2, "Users" }
-
-            match users.read().as_ref() {
-                None => rsx! { span { class: "text-[0.8rem] text-[var(--text-muted)]", "Loading users…" } },
-                Some(Err(e)) => rsx! { span { class: "text-[0.8rem] text-[var(--error)]", "{clean_err(e)}" } },
-                Some(Ok(list)) => rsx! {
-                    div { class: "flex flex-col divide-y divide-[var(--border)]",
-                        for u in list.clone() {
-                            UserRow { key: "{u.id}", own: u.id == my_id, user: u, on_change: move |msg: Result<String, String>| {
-                                state.set(Some(msg));
-                                users.restart();
-                            } }
-                        }
-                    }
-                },
-            }
-
-            form { class: "flex flex-col gap-3 pt-4 border-t border-[var(--border)]", onsubmit: create,
-                span { class: LABEL, "Add user" }
-                input { class: INPUT, r#type: "email", placeholder: "email", autocomplete: "off",
-                    value: "{email}", oninput: move |e| email.set(e.value()) }
-                input { class: INPUT, r#type: "password", placeholder: "initial password (min. 10)", autocomplete: "new-password",
-                    value: "{password}", oninput: move |e| password.set(e.value()) }
-                label { class: "flex items-center gap-2 text-[0.8rem] text-[var(--text-muted)]",
-                    input { r#type: "checkbox", checked: *admin.read(), onchange: move |e| admin.set(e.checked()) }
-                    "Administrator"
+        div { class: OVERLAY,
+            form { class: PANEL, role: "dialog", aria_modal: "true", aria_label: "Adicionar usuário", onsubmit: create,
+                h2 { class: H2, "Adicionar usuário" }
+                div { class: "flex flex-col gap-[0.45rem]",
+                    label { class: LABEL, r#for: "new-user-email", "E-mail" }
+                    input { id: "new-user-email", class: INPUT, r#type: "email", autocomplete: "off",
+                        value: "{email}", oninput: move |e| email.set(e.value()) }
                 }
-                div { class: "flex items-center justify-between",
-                    Status { state: state.read().clone() }
-                    button { class: BTN, r#type: "submit", disabled: busy(), "Create user" }
+                div { class: "flex flex-col gap-[0.45rem]",
+                    label { class: LABEL, r#for: "new-user-password", "Senha inicial (mín. 10)" }
+                    input { id: "new-user-password", class: INPUT, r#type: "password", autocomplete: "new-password",
+                        value: "{password}", oninput: move |e| password.set(e.value()) }
+                }
+                div { class: "flex items-center justify-between gap-3",
+                    span { class: "text-[0.85rem] text-[var(--text)]", "Administrador" }
+                    Switch { on: admin(), label: "Administrador", onchange: move |v: bool| admin.set(v) }
+                }
+                if let Some(msg) = error() {
+                    span { class: "text-[0.75rem] text-[var(--error)]", role: "status", "{msg}" }
+                }
+                div { class: "flex justify-end gap-3 pt-4 border-t border-[var(--border)]",
+                    button { class: BTN_SECONDARY, r#type: "button", onclick: move |_| on_close.call(()), "Cancelar" }
+                    button { class: BTN, r#type: "submit", disabled: busy(), "Criar" }
                 }
             }
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Danger {
+    Reset2fa,
+    Delete,
+}
+
 #[component]
-fn UserRow(
+fn UserPanel(
     user: crate::models::UserSummary,
-    /// The signed-in admin's own row.
     own: bool,
+    on_close: EventHandler<()>,
     on_change: EventHandler<Result<String, String>>,
 ) -> Element {
     let step_up = use_context::<StepUp>();
-    let mut confirm_reset = use_signal(|| false);
-    // Shared by the two step-up actions of this row.
     let mut busy = use_signal(|| false);
+    let mut confirm = use_signal(|| Option::<Danger>::None);
     let mut new_pw = use_signal(String::new);
     let mut quota = use_signal(|| match user.quota_bytes {
         None => String::new(),
@@ -504,106 +648,144 @@ fn UserRow(
         Some(b) => format_bytes(b as u64).replace(' ', ""),
     });
     let id = user.id.clone();
+    let email = user.email.clone();
     let used = format_bytes(user.used_bytes.max(0) as u64);
-    let role = user.role.as_str();
 
-    let id_del = id.clone();
-    let email_del = user.email.clone();
-    let id_pw = id.clone();
-    let id_q = id.clone();
-    let id_2fa = id.clone();
-    let email_2fa = user.email.clone();
+    let reset_pw = {
+        let id = id.clone();
+        move |evt: Event<FormData>| {
+            evt.prevent_default();
+            if *busy.peek() {
+                return;
+            }
+            busy.set(true);
+            let id = id.clone();
+            let pw = new_pw.read().clone();
+            spawn(async move {
+                let res = step_up.run(|| reset_user_password(id.clone(), pw.clone())).await;
+                busy.set(false);
+                let Some(res) = res else { return };
+                if res.is_ok() {
+                    new_pw.set(String::new());
+                }
+                on_change.call(res.map(|()| "Senha redefinida".to_owned()));
+            });
+        }
+    };
+
+    let save_quota = {
+        let id = id.clone();
+        move |evt: Event<FormData>| {
+            evt.prevent_default();
+            let id = id.clone();
+            let q = quota.read().clone();
+            spawn(async move {
+                on_change.call(set_user_quota(id, q).await.map(|_| "Quota salva".to_owned()).map_err(clean_err));
+            });
+        }
+    };
+
+    let run_danger = {
+        let id = id.clone();
+        let email = email.clone();
+        move |danger: Danger| {
+            confirm.set(None);
+            if *busy.peek() {
+                return;
+            }
+            busy.set(true);
+            let id = id.clone();
+            let email = email.clone();
+            spawn(async move {
+                match danger {
+                    Danger::Reset2fa => {
+                        let result = step_up.run(|| reset_user_2fa(id.clone())).await;
+                        busy.set(false);
+                        if let Some(result) = result {
+                            on_change.call(result.map(|()| format!("2FA de {email} zerado")));
+                        }
+                    }
+                    Danger::Delete => {
+                        let result = delete_user(id).await;
+                        busy.set(false);
+                        if result.is_ok() {
+                            on_close.call(());
+                        }
+                        on_change.call(result.map(|_| format!("{email} excluído")).map_err(clean_err));
+                    }
+                }
+            });
+        }
+    };
 
     rsx! {
-        div { class: "flex flex-col gap-2 py-3",
-            div { class: "flex items-center justify-between gap-3",
-                div { class: "flex flex-col",
-                    span { class: "text-[0.85rem] text-[var(--text-bright)]", "{user.email}" }
-                    span { class: "text-[0.7rem] text-[var(--text-muted)]", "{role} · using {used}" }
-                }
-                div { class: "flex gap-2",
-                    if !own {
-                        button { class: BTN_DANGER, r#type: "button", disabled: busy(),
-                            onclick: move |_| confirm_reset.set(true),
-                            "Zerar 2FA"
+        div { class: OVERLAY,
+            div { class: PANEL, role: "dialog", aria_modal: "true", aria_label: "{email}",
+                div { class: "flex items-start justify-between gap-3",
+                    div { class: "flex flex-col gap-1 min-w-0",
+                        span { class: "truncate text-[1rem] text-[var(--text-bright)]", "{email}" }
+                        span { class: "text-[0.75rem] text-[var(--text-muted)]",
+                            "{role_label(&user.role)} · usando {used} de {quota_label(user.quota_bytes)}"
                         }
                     }
-                    button { class: BTN_DANGER, r#type: "button",
-                        onclick: move |_| {
-                            let id = id_del.clone();
-                            let email = email_del.clone();
-                            spawn(async move {
-                                on_change.call(delete_user(id).await.map(|_| format!("Deleted {email}")).map_err(clean_err));
-                            });
-                        },
-                        "Delete"
+                    button { class: "bg-transparent border-0 cursor-pointer text-[1.4rem] leading-none text-[var(--text-muted)] hover:text-[var(--text-bright)]",
+                        r#type: "button", aria_label: "Fechar", onclick: move |_| on_close.call(()), "×" }
+                }
+
+                form { class: "flex flex-col gap-[0.45rem]", onsubmit: reset_pw,
+                    label { class: LABEL, r#for: "panel-pw", "Redefinir senha" }
+                    div { class: "flex gap-3",
+                        input { id: "panel-pw", class: INPUT, r#type: "password", placeholder: "nova senha (mín. 10)",
+                            autocomplete: "new-password", value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
+                        button { class: BTN_SECONDARY, r#type: "submit", disabled: busy(), "Redefinir" }
                     }
                 }
-            }
-            if confirm_reset() {
-                div { class: OVERLAY,
-                    div { class: DIALOG, role: "dialog", aria_modal: "true", aria_label: "Zerar 2FA",
-                        p { class: TEXT,
-                            "Zerar o 2FA de {user.email}? O app autenticador, as passkeys e os códigos de recuperação são removidos e a pessoa é desconectada."
-                        }
-                        button { class: BTN_DANGER, r#type: "button",
-                            onclick: move |_| {
-                                confirm_reset.set(false);
-                                if *busy.peek() {
-                                    return;
-                                }
-                                busy.set(true);
-                                let id = id_2fa.clone();
-                                let email = email_2fa.clone();
-                                spawn(async move {
-                                    let result = step_up.run(|| reset_user_2fa(id.clone())).await;
-                                    busy.set(false);
-                                    if let Some(result) = result {
-                                        on_change.call(result.map(|()| format!("2FA de {email} zerado")));
+
+                form { class: "flex flex-col gap-[0.45rem]", onsubmit: save_quota,
+                    label { class: LABEL, r#for: "panel-quota", "Quota" }
+                    div { class: "flex gap-3",
+                        input { id: "panel-quota", class: INPUT, placeholder: "vazio = padrão · 5GB · unlimited",
+                            value: "{quota}", oninput: move |e| quota.set(e.value()) }
+                        button { class: BTN_SECONDARY, r#type: "submit", "Salvar" }
+                    }
+                }
+
+                if !own {
+                    div { class: "flex flex-col gap-4 rounded border border-[var(--error)] p-4",
+                        span { class: "text-[0.7rem] font-medium tracking-[0.18em] uppercase text-[var(--error)]", "Zona de perigo" }
+                        match confirm() {
+                            Some(danger) => rsx! {
+                                p { class: TEXT,
+                                    match danger {
+                                        Danger::Reset2fa => "Zerar o 2FA de {email}? O app autenticador, as passkeys e os códigos de recuperação são removidos e a pessoa é desconectada.",
+                                        Danger::Delete => "Excluir {email}? A conta é apagada e não há como desfazer.",
                                     }
-                                });
+                                }
+                                div { class: "flex justify-end gap-3",
+                                    button { class: BTN_SECONDARY, r#type: "button", onclick: move |_| confirm.set(None), "Cancelar" }
+                                    button { class: BTN_DANGER, r#type: "button", disabled: busy(),
+                                        onclick: {
+                                            let mut run_danger = run_danger.clone();
+                                            move |_| run_danger(danger)
+                                        },
+                                        "Confirmar"
+                                    }
+                                }
                             },
-                            "Zerar 2FA"
+                            None => rsx! {
+                                div { class: "flex items-center justify-between gap-3",
+                                    span { class: TEXT, "Remove o app autenticador, as passkeys e os códigos." }
+                                    button { class: BTN_DANGER, r#type: "button", disabled: busy(),
+                                        onclick: move |_| confirm.set(Some(Danger::Reset2fa)), "Zerar 2FA" }
+                                }
+                                div { class: "flex items-center justify-between gap-3",
+                                    span { class: TEXT, "Apaga a conta." }
+                                    button { class: BTN_DANGER, r#type: "button", disabled: busy(),
+                                        onclick: move |_| confirm.set(Some(Danger::Delete)), "Excluir" }
+                                }
+                            },
                         }
-                        button { class: LINK, r#type: "button", onclick: move |_| confirm_reset.set(false), "Cancelar" }
                     }
-                }
-            }
-            div { class: "flex gap-2",
-                input { class: INPUT, r#type: "password", placeholder: "new password", autocomplete: "new-password",
-                    value: "{new_pw}", oninput: move |e| new_pw.set(e.value()) }
-                button { class: BTN, r#type: "button", disabled: busy(),
-                    onclick: move |_| {
-                        if *busy.peek() {
-                            return;
-                        }
-                        busy.set(true);
-                        let id = id_pw.clone();
-                        let pw = new_pw.read().clone();
-                        spawn(async move {
-                            let call = || reset_user_password(id.clone(), pw.clone());
-                            let res = step_up.run(call).await;
-                            busy.set(false);
-                            let Some(res) = res else { return };
-                            if res.is_ok() { new_pw.set(String::new()); }
-                            on_change.call(res.map(|()| "Password reset".to_owned()));
-                        });
-                    },
-                    "Reset"
-                }
-            }
-            div { class: "flex gap-2",
-                input { class: INPUT, placeholder: "quota (empty = default, e.g. 5GB, unlimited)",
-                    value: "{quota}", oninput: move |e| quota.set(e.value()) }
-                button { class: BTN, r#type: "button",
-                    onclick: move |_| {
-                        let id = id_q.clone();
-                        let q = quota.read().clone();
-                        spawn(async move {
-                            on_change.call(set_user_quota(id, q).await.map(|_| "Quota saved".to_owned()).map_err(clean_err));
-                        });
-                    },
-                    "Set quota"
                 }
             }
         }
