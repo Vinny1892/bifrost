@@ -251,6 +251,14 @@ spec:
 A failed hook marks the sync as failed; Argo CD Notifications can alert on
 `on-sync-failed`. It does not roll back by itself.
 
+### Automatic deploys from `:edge`
+
+Every push to `master` that passes CI publishes a new multi-arch
+`ghcr.io/vinny1892/bifrost:edge` (amd64 + arm64). If the cluster tracks that
+tag by digest (for example with Argo CD Image Updater), the new digest rolls
+out without a manual bump, and the `PostSync` smoke test above checks it.
+Release tags (`v*`) are published as-is and never move `:edge`.
+
 ### Upgrading from Hermes (pre-rename)
 
 The project was renamed Hermes → Bifrost and the old names are gone:
