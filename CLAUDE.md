@@ -127,7 +127,7 @@ Available on both WASM and server. On the client they become HTTP calls; on the 
 | `passkey_factor_start` / `passkey_factor_finish(credential)` | Pending login; passkey as the second factor |
 | `passkey_register_start` / `passkey_register_finish(challenge_id, name, credential)` | Settings (step-up if a factor exists) or forced enrolment |
 | `get_security_status` | Signed in; TOTP on, passkeys, recovery codes left, required |
-| `step_up_totp(code)` / `step_up_passkey_start` / `step_up_passkey_finish(credential)` | Signed in; proves a factor for the next sensitive action |
+| `step_up_password(password)` / `step_up_passkey_start` / `step_up_passkey_finish(credential)` | Signed in; confirms the user (password or passkey, never a TOTP code) for the next sensitive action; wrong passwords: 5 per 15 min per user |
 | `disable_totp` / `remove_passkey(id)` / `regenerate_recovery_codes` | Signed in + step-up; the last factor can't be removed while required |
 | `set_mfa_required(guests, on)` | Admin with 2FA + step-up |
 | `reset_user_2fa(user_id)` | Admin with 2FA + step-up; not on oneself |
@@ -157,10 +157,11 @@ challenge id is never accepted as a session.
 
 **Step-up rule.** Changing factors (adding when one exists, removing, new
 recovery codes), toggling the requirement, resetting another user's 2FA,
-creating an admin and resetting a user's password need a TOTP code or passkey
-confirmed in the last 5 minutes by this session, used up by one action. Admins
-without a factor can still create admins and reset passwords, but not touch the
-2FA switches or reset others' 2FA. A recovery code is not a step-up.
+creating an admin and resetting a user's password need the account password or
+a passkey confirmed in the last 5 minutes by this session, used up by one
+action. A TOTP code or a recovery code is never a step-up (TOTP is only a login
+factor). Admins without a factor can still create admins and reset passwords,
+but not touch the 2FA switches or reset others' 2FA.
 
 The requirement flags `require_2fa` (admins + users) and `require_2fa_guests`
 live in `server_config`, off by default, and are not in `set_app_config`'s

@@ -564,6 +564,28 @@ pub async fn change_password(
     set_password(pool, user_id, new, Some(keep_token)).await
 }
 
+/// Checks the signed-in user's own password to confirm a sensitive action.
+/// Wrong passwords count per user (5 in 15 minutes, then
+/// `"too many attempts"`), so a stolen session can't guess it.
+pub async fn verify_step_up_password(pool: &SqlitePool, user_id: &str, password: &str) -> Result<bool> {
+    let key = format!("step-up|{user_id}");
+    if is_locked_out(&key) {
+        return Err(anyhow!("too many attempts"));
+    }
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow!("user not found"))?;
+    if verify_password_bounded(password.to_owned(), hash).await {
+        clear_failures(&key);
+        Ok(true)
+    } else {
+        record_failure(&key);
+        Ok(false)
+    }
+}
+
 /// The checks of [`reset_password`] that need no write: the password is
 /// strong enough and the user exists. Lets a caller refuse a typo before it
 /// spends a step-up.

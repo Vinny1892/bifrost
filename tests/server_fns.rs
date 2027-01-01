@@ -600,20 +600,14 @@ async fn add_fake_passkey(pool: &SqlitePool, user_id: &str, id: &str) {
     .unwrap();
 }
 
-/// Lets the current code be used again (and clears the miss counter).
-async fn rewind_totp(pool: &SqlitePool, user_id: &str) {
-    sqlx::query("UPDATE user_totp SET last_step = 0, failed = 0, locked_until = NULL WHERE user_id = ?")
-        .bind(user_id)
-        .execute(pool)
-        .await
-        .unwrap();
+fn password_body(password: &str) -> String {
+    serde_json::json!({ "password": password }).to_string()
 }
 
-/// A successful TOTP step-up on `cookie`'s session.
-async fn step_up(app: &Router, pool: &SqlitePool, user_id: &str, secret: &str, cookie: &str) {
-    rewind_totp(pool, user_id).await;
-    let (status, text) = call(app, "step_up_totp", &code_body(&code_for(secret)), Some(cookie)).await;
-    assert_eq!(status, StatusCode::OK, "step_up_totp: {text}");
+/// A successful password step-up on `cookie`'s session.
+async fn step_up(app: &Router, _pool: &SqlitePool, _user_id: &str, _secret: &str, cookie: &str) {
+    let (status, text) = call(app, "step_up_password", &password_body(PASSWORD), Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK, "step_up_password: {text}");
 }
 
 async fn totp_enabled(pool: &SqlitePool, user_id: &str) -> bool {
@@ -672,15 +666,12 @@ async fn sensitive_fn_without_step_up_is_403(app: &Router, pool: &SqlitePool) {
     assert_eq!(status, StatusCode::OK, "create USER: {text}");
 }
 
-async fn step_up_totp_then_disable_totp_succeeds(app: &Router, pool: &SqlitePool) {
+async fn step_up_password_then_disable_totp_succeeds(app: &Router, pool: &SqlitePool) {
     let (user, secret, cookie) = signed_in_with_totp(pool, "su-disable@example.com", Role::User).await;
     step_up(app, pool, &user.id, &secret, &cookie).await;
     let (status, text) = call(app, "disable_totp", "{}", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(!totp_enabled(pool, &user.id).await);
-    // No TOTP left: a TOTP step-up is a wrong code, never a 500.
-    let (status, text) = call(app, "step_up_totp", &code_body(&code_for(&secret)), Some(&cookie)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
 }
 
 async fn step_up_is_single_use(app: &Router, pool: &SqlitePool) {
@@ -716,44 +707,27 @@ async fn first_factor_needs_no_step_up(app: &Router, pool: &SqlitePool) {
     }
 }
 
-/// The code just used at login is "already used", not wrong; it is not
-/// counted as a miss.
-async fn step_up_with_login_code_says_wait(app: &Router, pool: &SqlitePool) {
-    let (user, secret) = user_with_totp(pool, "su-replay@example.com", Role::User).await;
-    let mfa = mfa_login(app, "su-replay@example.com").await;
-    let code = code_for(&secret);
-    let (status, headers, text) = call_full(app, "verify_second_factor", &code_body(&code), Some(&mfa)).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    let cookie = cookie_set(&headers, auth::SESSION_COOKIE).unwrap();
-    let (status, text) = call(app, "step_up_totp", &code_body(&code), Some(&cookie)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-    assert!(text.contains("code already used, wait for the next one"), "{text}");
-    let failed: i64 = sqlx::query_scalar("SELECT failed FROM user_totp WHERE user_id = ?")
-        .bind(&user.id)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(failed, 0);
+/// A TOTP code confirms nothing: the step-up is the password or a passkey.
+async fn totp_code_is_no_step_up(app: &Router, pool: &SqlitePool) {
+    let (_, secret, cookie) = signed_in_with_totp(pool, "su-code@example.com", Role::User).await;
+    let (status, text) = call(app, "step_up_password", &password_body(&code_for(&secret)), Some(&cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(text.contains("wrong password"), "{text}");
     let (status, _) = call(app, "regenerate_recovery_codes", "{}", Some(&cookie)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// Step-up codes go through the per-user TOTP throttle.
-async fn step_up_totp_is_throttled(app: &Router, pool: &SqlitePool) {
-    let (user, secret, cookie) = signed_in_with_totp(pool, "su-throttle@example.com", Role::User).await;
-    let wrong = wrong_code_for(&secret);
+/// Wrong step-up passwords are throttled per user: 5 misses, then 429 even
+/// for the right one.
+async fn step_up_password_is_throttled(app: &Router, pool: &SqlitePool) {
+    let (_, _, cookie) = signed_in_with_totp(pool, "su-throttle@example.com", Role::User).await;
     for i in 0..5 {
-        let (status, text) = call(app, "step_up_totp", &code_body(&wrong), Some(&cookie)).await;
+        let (status, text) = call(app, "step_up_password", &password_body("not-the-password"), Some(&cookie)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "miss {}: {text}", i + 1);
-        assert!(text.contains("invalid code"), "{text}");
+        assert!(text.contains("wrong password"), "{text}");
     }
-    let (status, text) = call(app, "step_up_totp", &code_body(&code_for(&secret)), Some(&cookie)).await;
+    let (status, text) = call(app, "step_up_password", &password_body(PASSWORD), Some(&cookie)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
-    // Recovery codes are no step-up.
-    rewind_totp(pool, &user.id).await;
-    let codes = totp::regenerate_recovery_codes(pool, &user.id).await.unwrap();
-    let (status, text) = call(app, "step_up_totp", &code_body(&codes[0]), Some(&cookie)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
     let (status, _) = call(app, "regenerate_recovery_codes", "{}", Some(&cookie)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
@@ -1101,7 +1075,7 @@ async fn server_functions_answer_401_and_403() {
             "passkey_register_finish",
             r#"{"challenge_id":"x","name":"k","credential":"{}"}"#,
         ),
-        ("step_up_totp", r#"{"code":"123456"}"#),
+        ("step_up_password", r#"{"password":"x"}"#),
         ("step_up_passkey_start", "{}"),
         ("step_up_passkey_finish", r#"{"credential":"{}"}"#),
         ("disable_totp", "{}"),
@@ -1160,12 +1134,12 @@ async fn server_functions_answer_401_and_403() {
 
     // Step-up.
     sensitive_fn_without_step_up_is_403(&app, &pool).await;
-    step_up_totp_then_disable_totp_succeeds(&app, &pool).await;
+    step_up_password_then_disable_totp_succeeds(&app, &pool).await;
     step_up_is_single_use(&app, &pool).await;
     step_up_bound_to_session(&app, &pool).await;
     first_factor_needs_no_step_up(&app, &pool).await;
-    step_up_with_login_code_says_wait(&app, &pool).await;
-    step_up_totp_is_throttled(&app, &pool).await;
+    totp_code_is_no_step_up(&app, &pool).await;
+    step_up_password_is_throttled(&app, &pool).await;
     last_required_factor_is_409(&app, &pool).await;
     admin_2fa_actions(&app, &pool, &admin, &user).await;
     step_up_unlocks_adding_a_factor(&app, &pool).await;
