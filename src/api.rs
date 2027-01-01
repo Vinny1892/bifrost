@@ -42,11 +42,6 @@ pub const STEP_UP_REQUIRED: &str = "step-up required";
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const TOTP_ALREADY_ENABLED: &str = "totp already enabled";
 
-/// Message returned for a step-up code that was already accepted (e.g. the
-/// one just typed at login).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub const CODE_ALREADY_USED: &str = "code already used, wait for the next one";
-
 /// Message returned when a signed-in non-admin calls an admin function.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const ADMIN_ONLY: &str = "admin only";
@@ -790,30 +785,26 @@ pub async fn get_security_status() -> Result<SecurityStatus, ServerFnError> {
 
 // ── Step-up ───────────────────────────────────────────────────────────────────
 //
-// Sensitive security actions need a second factor proven moments before: a
+// Sensitive security actions need the user confirmed moments before: a
 // `StepUp` challenge bound to the session (SHA-256 of its token), verified by
-// a TOTP code or a passkey, valid 5 minutes and used up by one action.
+// the account password or a passkey, valid 5 minutes and used up by one
+// action. A TOTP code does not confirm anything: it is only a login factor.
 
-/// Confirms the signed-in user with a current TOTP code (not a recovery
-/// code). Wrong codes count against the per-user TOTP lock; the code just
-/// used (e.g. at login) is `400 "code already used, wait for the next one"`.
+/// Message returned for a wrong password at a step-up.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const WRONG_PASSWORD: &str = "wrong password";
+
+/// Confirms the signed-in user with their account password. Wrong passwords
+/// count per user (5 in 15 minutes, then `429`).
 #[server]
-pub async fn step_up_totp(code: String) -> Result<(), ServerFnError> {
-    use crate::server::{challenges, db::global_pool, totp};
+pub async fn step_up_password(password: String) -> Result<(), ServerFnError> {
+    use crate::server::{auth, challenges, db::global_pool};
 
     let (user, token) = guard::current_user().await?;
     let pool = global_pool();
-    let code = code.trim();
-    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(guard::unauthorized(INVALID_CODE));
-    }
-    let now = chrono::Utc::now().timestamp().max(0) as u64;
-    if totp::is_used_code(pool, &user.id, code, now).await.map_err(guard::internal)? {
-        return Err(guard::bad_request(CODE_ALREADY_USED));
-    }
-    match totp::verify(pool, &user.id, code, now).await {
+    match auth::verify_step_up_password(pool, &user.id, &password).await {
         Ok(true) => {}
-        Ok(false) => return Err(guard::unauthorized(INVALID_CODE)),
+        Ok(false) => return Err(guard::unauthorized(WRONG_PASSWORD)),
         Err(e) if e.to_string() == "too many attempts" => return Err(guard::locked_out()),
         Err(e) => return Err(guard::internal(e)),
     }

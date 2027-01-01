@@ -183,24 +183,6 @@ pub async fn verify(pool: &SqlitePool, user_id: &str, code: &str, now_unix: u64)
     Ok(accepted.rows_affected() == 1)
 }
 
-/// Whether `code` is one the user's confirmed TOTP already accepted (its step
-/// is at or below `last_step`) and no unused step around `now_unix` matches
-/// it. Not an attempt: nothing is counted. For the "wait for the next code"
-/// message, so a code reused right after login is not reported as wrong.
-pub async fn is_used_code(pool: &SqlitePool, user_id: &str, code: &str, now_unix: u64) -> Result<bool> {
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT secret, last_step FROM user_totp WHERE user_id = ? AND confirmed_at IS NOT NULL",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((secret, last_step)) = row else {
-        return Ok(false);
-    };
-    let steps = matching_steps(&secret, code, now_unix)?;
-    Ok(!steps.is_empty() && steps.iter().all(|step| *step <= last_step))
-}
-
 /// Uses up a recovery code; case and whitespace do not matter.
 pub async fn use_recovery_code(pool: &SqlitePool, user_id: &str, code: &str) -> Result<bool> {
     let normalized: String = code
@@ -657,27 +639,6 @@ mod tests {
             assert!(!codes.contains(hash));
         }
         assert!(stored.contains(&hash_code(&codes[0])));
-    }
-
-    #[tokio::test]
-    async fn used_code_is_recognised_without_counting_a_miss() {
-        let db = db_with_user().await;
-        let secret = enrolled(&db).await;
-        let code = code_at(&secret, NOW);
-        assert!(!is_used_code(&db, "u1", &code, NOW).await.unwrap(), "not used yet");
-        assert!(verify(&db, "u1", &code, NOW).await.unwrap());
-        for _ in 0..10 {
-            assert!(is_used_code(&db, "u1", &code, NOW).await.unwrap());
-        }
-        let failed: i64 = sqlx::query_scalar("SELECT failed FROM user_totp WHERE user_id = 'u1'")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(failed, 0);
-        // The next step's code is not used; a wrong code is not "used" either.
-        assert!(!is_used_code(&db, "u1", &code_at(&secret, NOW + 30), NOW).await.unwrap());
-        assert!(!is_used_code(&db, "u1", &wrong_code(&secret, NOW), NOW).await.unwrap());
-        assert!(!is_used_code(&db, "nobody", &code, NOW).await.unwrap());
     }
 
     async fn require_for_users(db: &SqlitePool) {

@@ -1,4 +1,4 @@
-//! The step-up dialog: a fresh second factor before a sensitive action.
+//! The step-up dialog: the password or a passkey before a sensitive action.
 
 use std::fmt::Display;
 use std::future::Future;
@@ -6,13 +6,14 @@ use std::future::Future;
 use dioxus::prelude::*;
 use futures_channel::oneshot;
 
-use crate::api::{get_security_status, step_up_passkey_finish, step_up_passkey_start, step_up_totp};
+use crate::api::{get_security_status, step_up_passkey_finish, step_up_passkey_start, step_up_password};
 use crate::components::passkey;
 use crate::components::two_factor::{
-    js_error, retry_after_step_up, security_error, CodeForm, ALT_BUTTON, LINK, TEXT,
+    js_error, retry_after_step_up, security_error, ALT_BUTTON, LABEL, LINK, TEXT,
 };
 
 pub const OVERLAY: &str = "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60";
+const PASSWORD: &str = "w-full bg-[var(--surface-2)] border border-[var(--border)] rounded text-[var(--text)] font-[var(--font)] text-[0.85rem] px-3 py-[0.55rem] outline-none focus:border-[var(--accent)] focus:shadow-[0_0_0_2px_var(--accent-dim)] transition-all";
 pub const DIALOG: &str = "w-full max-w-sm max-h-full overflow-y-auto bg-[var(--surface)] border border-[var(--border-lit)] rounded-lg p-6 flex flex-col gap-5";
 
 /// Handle to the page's [`StepUpDialog`].
@@ -69,21 +70,23 @@ fn StepUpForm(email: String) -> Element {
     let status = use_resource(get_security_status);
     // Only rendered after a click, so never during server rendering.
     let passkeys_here = use_resource(passkey::supported);
-    let mut code = use_signal(String::new);
+    let mut password = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
 
-    let submit = move |value: String| {
+    let submit = move |evt: Event<FormData>| {
+        evt.prevent_default();
         if *busy.peek() {
             return;
         }
         busy.set(true);
         error.set(None);
+        let value = password.peek().clone();
         spawn(async move {
-            match step_up_totp(value).await {
+            match step_up_password(value).await {
                 Ok(()) => step_up.answer(true),
                 Err(e) => {
-                    code.set(String::new());
+                    password.set(String::new());
                     error.set(Some(security_error(&e.to_string())));
                     busy.set(false);
                 }
@@ -131,10 +134,27 @@ fn StepUpForm(email: String) -> Element {
                             if has_passkey && here {
                                 button { class: ALT_BUTTON, r#type: "button", disabled: busy(), onclick: with_passkey, "Confirmar com passkey" }
                             }
-                            if st.totp {
-                                CodeForm { id: "step-up-code", email: email.clone(), code, recovery: false, busy, onsubmit: submit }
-                            } else if passkeys_here() == Some(false) {
-                                p { class: TEXT, "Passkeys não funcionam neste endereço ou navegador." }
+                            form { class: "flex flex-col gap-3", onsubmit: submit,
+                                input {
+                                    class: "sr-only",
+                                    r#type: "text",
+                                    name: "username",
+                                    autocomplete: "username",
+                                    tabindex: "-1",
+                                    aria_hidden: "true",
+                                    readonly: true,
+                                    value: "{email}",
+                                }
+                                label { class: LABEL, r#for: "step-up-password", "Senha" }
+                                input {
+                                    id: "step-up-password",
+                                    class: PASSWORD,
+                                    r#type: "password",
+                                    autocomplete: "current-password",
+                                    value: "{password}",
+                                    oninput: move |e| password.set(e.value()),
+                                }
+                                button { class: ALT_BUTTON, r#type: "submit", disabled: busy() || password.read().is_empty(), "Confirmar com senha" }
                             }
                         }
                     }

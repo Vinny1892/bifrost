@@ -28,7 +28,7 @@ pub fn security_error(raw: &str) -> String {
     let message = clean_error(raw);
     let copy = match message.as_str() {
         crate::api::INVALID_CODE => "Código inválido",
-        crate::api::CODE_ALREADY_USED => "Código já usado, espere o próximo",
+        crate::api::WRONG_PASSWORD => "Senha incorreta",
         crate::api::STEP_UP_REQUIRED => "Confirme de novo para continuar",
         crate::api::TOTP_ALREADY_ENABLED => "O app autenticador já está ativo",
         "enable 2FA on your own account first" => "Ative o 2FA na sua conta primeiro",
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn server_errors_become_portuguese_copy() {
         for (raw, copy) in [
-            ("code already used, wait for the next one", "Código já usado, espere o próximo"),
+            ("wrong password", "Senha incorreta"),
             ("enable 2FA on your own account first", "Ative o 2FA na sua conta primeiro"),
             ("2FA is required; add another method first", "O 2FA é obrigatório: adicione outro método antes"),
             ("invalid code", "Código inválido"),
