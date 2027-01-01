@@ -16,7 +16,6 @@
     --spacing: 0.25rem;
     --container-sm: 24rem;
     --container-lg: 32rem;
-    --container-2xl: 42rem;
     --container-5xl: 64rem;
     --text-sm: 0.875rem;
     --text-sm--line-height: calc(1.25 / 0.875);
@@ -365,9 +364,6 @@
   }
   .w-\[1\.05rem\] {
     width: 1.05rem;
-  }
-  .w-\[5\.5rem\] {
-    width: 5.5rem;
   }
   .w-\[6px\] {
     width: 6px;
